@@ -1,15 +1,17 @@
+use std::collections::VecDeque;
 use std::io;
 use std::net::{IpAddr, Ipv4Addr, SocketAddr, UdpSocket};
 use std::sync::atomic::Ordering;
 use std::sync::Arc;
 use std::time::Duration;
 
-use mdns_sd::{DaemonEvent, IfKind, ServiceDaemon, ServiceInfo};
+use mdns_sd::{DaemonEvent, IfKind, IfPredicate, ServiceDaemon, ServiceInfo};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use socket2::{Domain, Protocol, SockRef, Socket, TcpKeepalive, Type};
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, BufReader};
 use tokio::net::{TcpListener, TcpStream};
+use tokio::sync::oneshot;
 use tokio::task::{JoinHandle, JoinSet};
 use tokio::time::{timeout, timeout_at, Instant};
 use tracing::{debug, warn};
@@ -92,6 +94,7 @@ impl PeerTarget {
                 let (reader, writer) = tokio::io::split(stream);
                 if let Err(error) = run_session(
                     (reader, writer),
+                    None,
                     self.input.clone(),
                     self.pairing.clone(),
                     self.name.clone(),
@@ -115,13 +118,20 @@ impl PeerTarget {
 impl Receiver {
     pub async fn start(
         name: String,
-        ip: Ipv4Addr,
+        ip: impl Into<Option<Ipv4Addr>>,
         pairing: Arc<PairingState>,
         mode: TrackpadMode,
         input: Arc<dyn RemoteInput>,
     ) -> Result<Self> {
-        let (mut receiver, records) =
-            Self::listen(name.clone(), ip.into(), pairing.clone(), mode, input).await?;
+        let ip = ip.into();
+        let (mut receiver, records) = Self::listen(
+            name.clone(),
+            ip.unwrap_or(Ipv4Addr::UNSPECIFIED).into(),
+            pairing.clone(),
+            mode,
+            input,
+        )
+        .await?;
         let device_id = hex::encode(pairing.mac);
         let host = format!("myremote-{device_id}.local.");
         let result = receiver.advertise(&name, &host, ip, &records);
@@ -136,16 +146,25 @@ impl Receiver {
         &mut self,
         name: &str,
         host: &str,
-        ip: Ipv4Addr,
+        ip: impl Into<Option<Ipv4Addr>>,
         records: &[DiscoveryRecord],
     ) -> Result<()> {
+        let ip = ip.into().filter(|ip| !ip.is_unspecified());
         let mdns = ServiceDaemon::new().map_err(mdns_error)?;
         // Keep the handle available for cleanup even if registration is interrupted.
         self.mdns = Some((mdns.clone(), Vec::new()));
         let events = mdns.monitor().map_err(mdns_error)?;
+        mdns.set_ip_check_interval(1).map_err(mdns_error)?;
         mdns.disable_interface(IfKind::All).map_err(mdns_error)?;
-        mdns.enable_interface(IfKind::Addr(ip.into()))
-            .map_err(mdns_error)?;
+        mdns.enable_interface(IfKind::Predicate(IfPredicate::new(
+            move |interface| match interface.ip() {
+                IpAddr::V4(address) => {
+                    ip.map_or_else(|| is_lan_candidate(address), |ip| ip == address)
+                }
+                IpAddr::V6(_) => false,
+            },
+        )))
+        .map_err(mdns_error)?;
         let (_, services) = self.mdns.as_mut().unwrap();
         for record in records {
             let txt: Vec<_> = record
@@ -157,11 +176,18 @@ impl Receiver {
                 &format!("{}.local.", record.service_type),
                 name,
                 host,
-                IpAddr::V4(ip),
+                ip.map(|ip| ip.to_string()).unwrap_or_default(),
                 record.port,
                 &txt[..],
             )
             .map_err(mdns_error)?;
+            // The daemon updates these addresses and announces on newly available
+            // interfaces, even when we opened the listener before a network was up.
+            let info = if ip.is_none() {
+                info.enable_addr_auto()
+            } else {
+                info
+            };
             services.push(info.get_fullname().to_owned());
             mdns.register(info).map_err(mdns_error)?;
         }
@@ -176,6 +202,8 @@ impl Receiver {
                     DaemonEvent::NameChange(change) => {
                         debug!("Bonjour renamed a record: {change:?}")
                     }
+                    DaemonEvent::IpAdd(ip) => debug!("Bonjour added interface address {ip}"),
+                    DaemonEvent::IpDel(ip) => debug!("Bonjour removed interface address {ip}"),
                     _ => {}
                 }
             }
@@ -341,6 +369,8 @@ async fn bind(ip: IpAddr, preferred: u16) -> io::Result<TcpListener> {
         if ip.is_ipv6() && ip.is_unspecified() {
             let socket = Socket::new(Domain::IPV6, Type::STREAM, Some(Protocol::TCP))?;
             socket.set_only_v6(false)?;
+            #[cfg(unix)]
+            socket.set_reuse_address(true)?;
             socket.set_nonblocking(true)?;
             socket.bind(&SocketAddr::new(ip, port).into())?;
             socket.listen(128)?;
@@ -431,11 +461,11 @@ async fn relay_endpoint(listener: TcpListener, destination: SocketAddr) {
     loop {
         tokio::select! {
             Some(_) = clients.join_next(), if !clients.is_empty() => {}
-            Ok((mut local, _)) = listener.accept(), if clients.len() < MAX_CONNECTIONS => {
+            (mut local, _) = accept(&listener), if clients.len() < MAX_CONNECTIONS => {
                 clients.spawn(async move {
                     if let Ok(Ok(mut remote)) = timeout(Duration::from_secs(5), TcpStream::connect(destination)).await {
-                        let _ = local.set_nodelay(true);
-                        let _ = remote.set_nodelay(true);
+                        let _ = configure_tcp(&local);
+                        let _ = configure_tcp(&remote);
                         let _ = tokio::io::copy_bidirectional(&mut local, &mut remote).await;
                     }
                 });
@@ -449,7 +479,7 @@ async fn discovery_endpoint(listener: TcpListener, airplay: bool, pairing: Arc<P
     loop {
         tokio::select! {
             Some(_) = clients.join_next(), if !clients.is_empty() => {}
-            Ok((stream, _)) = listener.accept(), if clients.len() < MAX_CONNECTIONS => {
+            (stream, _) = accept(&listener), if clients.len() < MAX_CONNECTIONS => {
                 let pairing = pairing.clone();
                 clients.spawn(async move {
                     respond_to_discovery(stream, airplay, &pairing).await;
@@ -497,14 +527,25 @@ async fn companion_endpoint(
     input: Arc<dyn RemoteInput>,
 ) {
     let mut clients = JoinSet::new();
+    let mut idle = VecDeque::<oneshot::Sender<()>>::new();
     loop {
         tokio::select! {
+            biased;
             Some(_) = clients.join_next(), if !clients.is_empty() => {}
-            Ok((stream, peer)) = listener.accept(), if clients.len() < MAX_CONNECTIONS => {
+            (stream, peer) = accept(&listener), if clients.len() <= MAX_CONNECTIONS => {
+                idle.retain(|sender| !sender.is_closed());
+                // A burst of speculative TCP opens must not make an actual
+                // handshake wait for their idle timeouts. Only sockets that
+                // have yet to send a complete header are eligible to yield.
+                if clients.len() == MAX_CONNECTIONS && !displace_idle_connection(&mut idle) {
+                    continue;
+                }
+                let (cancel, displaced) = oneshot::channel();
+                idle.push_back(cancel);
                 let (name, pairing, input) = (name.clone(), pairing.clone(), input.clone());
                 clients.spawn(async move {
-                    let result = match tcp_parts(stream) {
-                        Ok(parts) => run_session(parts, input, pairing, name, mode, advertised_port).await,
+                    let result = match configure_tcp(&stream) {
+                        Ok(()) => run_session(stream.into_split(), Some(displaced), input, pairing, name, mode, advertised_port).await,
                         Err(error) => Err(error.into()),
                     };
                     if let Err(error) = result {
@@ -516,20 +557,40 @@ async fn companion_endpoint(
     }
 }
 
-fn tcp_parts(
-    stream: TcpStream,
-) -> io::Result<(
-    tokio::net::tcp::OwnedReadHalf,
-    tokio::net::tcp::OwnedWriteHalf,
-)> {
+fn displace_idle_connection(idle: &mut VecDeque<oneshot::Sender<()>>) -> bool {
+    while let Some(oldest) = idle.pop_front() {
+        if oldest.send(()).is_ok() {
+            return true;
+        }
+    }
+    false
+}
+
+async fn accept(listener: &TcpListener) -> (TcpStream, SocketAddr) {
+    loop {
+        match listener.accept().await {
+            Ok(connection) => return connection,
+            Err(error) => {
+                // An aborted connection or a transient system error can fail accept
+                // even though the listener is still usable.
+                debug!("TCP accept failed on {:?}: {error}", listener.local_addr());
+                tokio::time::sleep(Duration::from_millis(100)).await;
+            }
+        }
+    }
+}
+
+fn configure_tcp(stream: &TcpStream) -> io::Result<()> {
     stream.set_nodelay(true)?;
-    // Keep verified sockets usable across idle periods while letting the OS
-    // reclaim dead connections when an iPhone changes networks.
+    // Preserve idle connections and retire a dead route after three missed probes.
     let keepalive = TcpKeepalive::new()
         .with_time(Duration::from_secs(10))
-        .with_interval(Duration::from_secs(3));
-    let _ = SockRef::from(&stream).set_tcp_keepalive(&keepalive);
-    Ok(stream.into_split())
+        .with_interval(Duration::from_secs(2))
+        .with_retries(3);
+    if let Err(error) = SockRef::from(stream).set_tcp_keepalive(&keepalive) {
+        debug!("TCP keepalive configuration failed: {error}");
+    }
+    Ok(())
 }
 
 async fn run_session(
@@ -537,19 +598,26 @@ async fn run_session(
         impl AsyncRead + Unpin,
         impl AsyncWrite + Send + Sync + Unpin + 'static,
     ),
+    displaced: Option<oneshot::Receiver<()>>,
     input: Arc<dyn RemoteInput>,
     pairing: Arc<PairingState>,
     name: Arc<str>,
     mode: TrackpadMode,
     advertised_port: Option<u16>,
 ) -> Result<()> {
+    let mut suspended = pairing.suspended.subscribe();
+    if *suspended.borrow_and_update() {
+        return Ok(());
+    }
     let mut reader = BufReader::with_capacity(16 * 1024, reader);
     let (mut session, replaced) =
         CompanionSession::new(writer, input, pairing, name, mode, advertised_port);
     let result = tokio::select! {
         biased;
+        // The desktop can close idle or active sockets before its network goes to sleep.
+        _ = suspended.changed() => Ok(()),
         _ = replaced => Ok(()),
-        result = read_session(&mut reader, &mut session) => result,
+        result = read_session(&mut reader, &mut session, displaced) => result,
     };
     if let Err(error) = &result {
         session.report_disconnect(error);
@@ -560,11 +628,11 @@ async fn run_session(
 async fn read_session(
     reader: &mut BufReader<impl AsyncRead + Unpin>,
     session: &mut CompanionSession,
+    mut displaced: Option<oneshot::Receiver<()>>,
 ) -> Result<()> {
     let auth_deadline = Instant::now() + PAIRING_WINDOW + Duration::from_secs(15);
     let mut focus_poll = tokio::time::interval(Duration::from_millis(250));
     focus_poll.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
-    let mut keyboard_probes = JoinSet::new();
     let mut media_poll = tokio::time::interval(Duration::from_secs(1));
     media_poll.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
     let mut media_probes = JoinSet::new();
@@ -584,6 +652,9 @@ async fn read_session(
                 let seek_deadline = session.seek_deadline();
                 tokio::select! {
                     biased;
+                    _ = async { displaced.as_mut().unwrap().await }, if displaced.is_some() => {
+                        return Ok(());
+                    }
                     // A buffered move or lift takes precedence over a local hold timer.
                     result = &mut read => {
                         result.map_err(|error| io::Error::new(io::ErrorKind::TimedOut, error))??;
@@ -595,11 +666,11 @@ async fn read_session(
                     _ = tokio::time::sleep_until(seek_deadline.unwrap_or(header_deadline)), if seek_deadline.is_some() => {
                         session.repeat_seek();
                     }
-                    _ = focus_poll.tick(), if session.watches_keyboard_focus() && keyboard_probes.is_empty() => {
-                        session.queue_keyboard_probe(&mut keyboard_probes);
+                    _ = focus_poll.tick(), if session.watches_keyboard_focus() && !session.has_keyboard_probe() => {
+                        session.queue_keyboard_probe();
                     }
-                    Some(result) = keyboard_probes.join_next(), if !keyboard_probes.is_empty() => {
-                        timeout(Duration::from_secs(5), session.publish_keyboard_focus(result.ok().flatten()))
+                    focus = session.keyboard_probe_result(), if session.has_keyboard_probe() => {
+                        timeout(Duration::from_secs(5), session.publish_keyboard_focus(focus))
                             .await
                             .map_err(|error| io::Error::new(io::ErrorKind::TimedOut, error))??;
                     }
@@ -613,6 +684,13 @@ async fn read_session(
                             .map_err(|error| io::Error::new(io::ErrorKind::TimedOut, error))??;
                     }
                 }
+            }
+        }
+        if let Some(mut cancel) = displaced.take() {
+            // Resolve a race between the first header and a new accept.
+            cancel.close();
+            if cancel.try_recv().is_ok() {
+                return Ok(());
             }
         }
         let size = u32::from_be_bytes([0, header[1], header[2], header[3]]) as usize;
@@ -636,6 +714,7 @@ mod tests {
     use crate::opack::{self, Value};
     use crate::tlv::{self, tags};
     use crate::FrameType;
+    use std::collections::BTreeMap;
 
     struct NoInput;
 
@@ -653,6 +732,97 @@ mod tests {
         }
     }
 
+    fn pairing_request() -> Vec<u8> {
+        let request = opack::pack(&Value::dict(vec![Value::kv(
+            "_pd",
+            Value::Bytes(tlv::write(&[(tags::SEQ_NO, &[1])])),
+        )]));
+        let mut packet = vec![FrameType::PsStart as u8, 0, 0, request.len() as u8];
+        packet.extend(request);
+        packet
+    }
+
+    async fn pair_setup_reply(stream: &mut TcpStream) -> BTreeMap<u8, Vec<u8>> {
+        stream.write_all(&pairing_request()).await.unwrap();
+        timeout(Duration::from_secs(3), async {
+            let mut header = [0; 4];
+            stream.read_exact(&mut header).await.unwrap();
+            assert_eq!(header[0], FrameType::PsNext as u8);
+            let mut bytes =
+                vec![0; u32::from_be_bytes([0, header[1], header[2], header[3]]) as usize];
+            stream.read_exact(&mut bytes).await.unwrap();
+            let (reply, _) = opack::unpack(&bytes).unwrap();
+            tlv::read(reply.get("_pd").and_then(Value::as_bytes).unwrap())
+        })
+        .await
+        .unwrap()
+    }
+
+    #[tokio::test]
+    async fn sleep_closes_existing_sessions_and_the_same_listener_accepts_after_wake() {
+        let directory = tempfile::tempdir().unwrap();
+        let state = Arc::new(PairingState::open(directory.path()).unwrap());
+        let (receiver, _) = Receiver::listen(
+            "myRemote test".to_owned(),
+            Ipv4Addr::LOCALHOST.into(),
+            state.clone(),
+            TrackpadMode::Mouse,
+            Arc::new(NoInput),
+        )
+        .await
+        .unwrap();
+        let address = (Ipv4Addr::LOCALHOST, receiver.ports[1]);
+        let pin = state.enable_pairing();
+        let mut existing = TcpStream::connect(address).await.unwrap();
+        assert!(pair_setup_reply(&mut existing)
+            .await
+            .contains_key(&tags::SALT));
+
+        state.set_companion_suspended(true);
+        let mut during_sleep = TcpStream::connect(address).await.unwrap();
+        for stream in [&mut existing, &mut during_sleep] {
+            assert_eq!(
+                timeout(Duration::from_secs(3), stream.read(&mut [0]))
+                    .await
+                    .unwrap()
+                    .unwrap(),
+                0
+            );
+        }
+
+        state.set_companion_suspended(false);
+        assert_eq!(state.pairing_code(), Some(pin));
+        let mut after_wake = TcpStream::connect(address).await.unwrap();
+        assert!(pair_setup_reply(&mut after_wake)
+            .await
+            .contains_key(&tags::SALT));
+
+        receiver.stop().await;
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn dual_stack_listener_reuses_its_port_after_closing_a_connection() {
+        use std::net::Ipv6Addr;
+
+        let wildcard = Ipv6Addr::UNSPECIFIED.into();
+        let listener = bind(wildcard, 0).await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let mut phone = TcpStream::connect((Ipv4Addr::LOCALHOST, port))
+            .await
+            .unwrap();
+        let (mut server, _) = listener.accept().await.unwrap();
+        server.shutdown().await.unwrap();
+        assert_eq!(phone.read(&mut [0]).await.unwrap(), 0);
+        phone.shutdown().await.unwrap();
+        assert_eq!(server.read(&mut [0]).await.unwrap(), 0);
+        drop(server);
+        drop(listener);
+
+        let restarted = bind(wildcard, port).await.unwrap();
+        assert_eq!(restarted.local_addr().unwrap().port(), port);
+    }
+
     #[tokio::test]
     async fn first_pairing_connection_shows_a_local_code_only_with_the_menu_enabled() {
         let directory = tempfile::tempdir().unwrap();
@@ -667,13 +837,6 @@ mod tests {
         .await
         .unwrap();
 
-        let request = opack::pack(&Value::dict(vec![Value::kv(
-            "_pd",
-            Value::Bytes(tlv::write(&[(tags::SEQ_NO, &[1])])),
-        )]));
-        let mut packet = vec![FrameType::PsStart as u8, 0, 0, request.len() as u8];
-        packet.extend(request);
-
         for menu_enabled in [false, true] {
             if menu_enabled {
                 state.enable_pairing_on_request();
@@ -681,18 +844,7 @@ mod tests {
             let mut stream = TcpStream::connect((Ipv4Addr::LOCALHOST, receiver.ports[1]))
                 .await
                 .unwrap();
-            stream.write_all(&packet).await.unwrap();
-            let mut header = [0; 4];
-            timeout(Duration::from_secs(3), stream.read_exact(&mut header))
-                .await
-                .unwrap()
-                .unwrap();
-            assert_eq!(header[0], FrameType::PsNext as u8);
-            let mut bytes =
-                vec![0; u32::from_be_bytes([0, header[1], header[2], header[3]]) as usize];
-            stream.read_exact(&mut bytes).await.unwrap();
-            let (reply, _) = opack::unpack(&bytes).unwrap();
-            let reply = tlv::read(reply.get("_pd").and_then(Value::as_bytes).unwrap());
+            let reply = pair_setup_reply(&mut stream).await;
             assert_eq!(reply[&tags::SEQ_NO], [2]);
             if menu_enabled {
                 assert!(reply.contains_key(&tags::SALT));

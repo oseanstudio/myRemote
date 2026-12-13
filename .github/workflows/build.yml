@@ -67,16 +67,23 @@ jobs:
           cargo build --locked
           python3 tests/bonjour_smoke.py target/debug/myremote
       - name: Test with an independent Companion client
-        if: runner.os == 'macOS' || (runner.os == 'Linux' && runner.arch == 'X64')
+        if: runner.os == 'macOS' || runner.arch == 'X64'
         shell: bash
         run: |
           cargo build --locked
-          python3 -m venv target/interop
-          target/interop/bin/python -m pip install pyatv==0.18.0 srptools==1.0.1
-          if [[ "$RUNNER_OS" == "macOS" ]]; then
-            target/interop/bin/python tests/companion_smoke.py target/debug/myremote --nearby
+          if [[ "$RUNNER_OS" == "Windows" ]]; then
+            python -m venv target/interop
+            python=target/interop/Scripts/python.exe
+            binary=target/debug/myremote.exe
           else
-            target/interop/bin/python tests/companion_smoke.py target/debug/myremote
+            python3 -m venv target/interop
+            python=target/interop/bin/python
+            binary=target/debug/myremote
+          fi
+          "$python" -m pip install pyatv==0.18.0 srptools==1.0.1
+          "$python" tests/companion_smoke.py "$binary"
+          if [[ "$RUNNER_OS" == "macOS" ]]; then
+            "$python" tests/companion_smoke.py "$binary" --nearby
           fi
       - name: Build a universal macOS DMG
         if: runner.os == 'macOS'

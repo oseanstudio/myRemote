@@ -27,7 +27,7 @@ The macOS build is ad-hoc signed. If access is missing at the first launch of a 
 
 On Mac, the installed app sets up **Open at Login** the first time you open it. Use **Open at Login** in the myRemote menu to change it. If macOS asks for approval, choose **Allow Open at Login…** to open Login Items in System Settings.
 
-If your iPhone cannot see myRemote, check the status at the top of the Mac menu. Use **Local Network Settings…** if macOS blocked discovery. Connect the iPhone and the computer to the same LAN when using local discovery.
+If your iPhone cannot see myRemote, check the status at the top of the Mac menu. Use **Local Network Settings…** if macOS blocked discovery and **Retry Discovery** to retry a failed registration. Connect the iPhone and the computer to the same LAN when using local discovery. When the Mac goes to sleep, myRemote closes old Remote connections. Your paired iPhone can reconnect as soon as the Mac is awake and back on the network.
 
 If your iPhone connects but the controls do nothing, press Back on the iPhone and check the myRemote menu. **iPhone input received** confirms that the button reached myRemote. **iPhone verified · waiting for Remote session** means the phone proved its identity and has yet to open the controls. If **Allow Accessibility…** appears, open it and grant this copy of myRemote access.
 
@@ -92,7 +92,7 @@ For another Mac player, create a shortcut named **myRemote Continue Playback** a
 ./myremote --help
 ```
 
-The receiver uses Bonjour for discovery. On macOS, it advertises through the system Bonjour service and listens on IPv4 and IPv6 by default. On Windows and Linux, use `--ip` to select a LAN adapter if needed. Guest Wi‑Fi and client isolation can block discovery.
+The receiver uses Bonjour for discovery. On macOS, it advertises through the system Bonjour service and listens on IPv4 and IPv6 by default. On Windows and Linux, it listens on all IPv4 interfaces by default, including interfaces that come online after launch. Use `--ip` to limit discovery and connections to a specific local address. Guest Wi‑Fi and client isolation can block discovery.
 
 On macOS, **Beta → Nearby iPhone** in the menu enables experimental peer-to-peer Wi‑Fi alongside normal discovery. Keep Wi‑Fi and Bluetooth turned on on both devices. To test without a shared network, disconnect both devices from their Wi‑Fi networks while leaving the radios on, unplug Ethernet if connected, and open Apple TV Remote on the nearby iPhone. Look for the name ending in **· Nearby**. If prompted, use **Pair iPhone…** on the Mac. Apple TV Remote discovery and reconnection over this link need testing on an iPhone.
 

@@ -1,6 +1,7 @@
 use std::cell::{Cell, RefCell};
 use std::io;
 use std::path::PathBuf;
+use std::time::{Duration, Instant};
 
 use objc2::rc::{autoreleasepool, Retained};
 use objc2::runtime::{ProtocolObject, Sel};
@@ -22,7 +23,9 @@ use crate::{
     mac_bonjour,
     mac_handoff::{self, Destination, Handoff, Outcome, Track},
     mac_login::LoginItem,
-    mac_peer, start_receiver,
+    mac_peer,
+    mac_power::PowerNotifications,
+    start_receiver,
     update::{self, Updater},
     version_label, ActiveReceiver, Options, VERSION,
 };
@@ -55,6 +58,7 @@ struct State {
     runtime: Runtime,
     menu: Retained<NSMenu>,
     active: RefCell<Option<ActiveReceiver>>,
+    power_notifications: RefCell<Option<PowerNotifications>>,
     error: RefCell<Option<String>>,
     accessibility_approval: RefCell<Option<ApprovalWatch>>,
     post_events_requested: Cell<bool>,
@@ -62,6 +66,7 @@ struct State {
     nearby_preference: Option<PathBuf>,
     nearby: RefCell<Option<mac_peer::Nearby>>,
     nearby_failed: Cell<bool>,
+    retry_nearby_at: Cell<Option<Instant>>,
     nearby_diagnostic: RefCell<Option<NearbyDiagnostic>>,
     handoff: RefCell<Option<Handoff>>,
     handoff_action: RefCell<Option<HandoffAction>>,
@@ -123,7 +128,18 @@ define_class!(
                 self.refresh_login_item(&item);
             }
             if let Some(item) = menu.itemWithTag(START_RECEIVER) {
-                item.setHidden(active.is_some());
+                let retry_discovery = matches!(
+                    discovery,
+                    Some(mac_bonjour::Status::Reconnecting
+                        | mac_bonjour::Status::LocalNetworkPermission
+                        | mac_bonjour::Status::Failed)
+                );
+                item.setHidden(active.is_some() && !retry_discovery);
+                item.setTitle(if retry_discovery {
+                    objc2_foundation::ns_string!("Retry Discovery")
+                } else {
+                    objc2_foundation::ns_string!("Retry Starting Receiver")
+                });
             }
             if let Some(item) = menu.itemWithTag(ACCESSIBILITY) {
                 item.setHidden(!self.needs_accessibility());
@@ -167,7 +183,10 @@ define_class!(
 
         #[unsafe(method(myRemoteStartReceiver:))]
         fn start_receiver(&self, _sender: &NSMenuItem) {
-            if self.ivars().active.borrow().is_some() {
+            if let Some(receiver) = self.ivars().active.borrow().as_ref() {
+                if let Some(bonjour) = &receiver.bonjour {
+                    bonjour.retry_handle().request();
+                }
                 return;
             }
             self.start();
@@ -192,6 +211,7 @@ define_class!(
         #[unsafe(method(myRemotePollMenu:))]
         fn poll_menu(&self, _timer: &NSTimer) {
             self.poll_accessibility_setup();
+            self.repair_nearby();
             self.poll_nearby_diagnostic();
             self.poll_handoff();
         }
@@ -367,6 +387,7 @@ impl MenuController {
             runtime,
             menu,
             active: RefCell::new(None),
+            power_notifications: RefCell::new(None),
             error: RefCell::new(None),
             accessibility_approval: RefCell::new(approval),
             post_events_requested: Cell::new(false),
@@ -374,6 +395,7 @@ impl MenuController {
             nearby_preference,
             nearby: RefCell::new(None),
             nearby_failed: Cell::new(false),
+            retry_nearby_at: Cell::new(None),
             nearby_diagnostic: RefCell::new(None),
             handoff: RefCell::new(None),
             handoff_action: RefCell::new(None),
@@ -388,6 +410,15 @@ impl MenuController {
         let state = self.ivars();
         match state.runtime.block_on(start_receiver(&state.options)) {
             Ok(receiver) => {
+                state
+                    .power_notifications
+                    .replace(Some(PowerNotifications::observe(
+                        &receiver.state,
+                        receiver
+                            .bonjour
+                            .as_ref()
+                            .map(mac_bonjour::Bonjour::retry_handle),
+                    )));
                 state.active.replace(Some(receiver));
                 state.error.replace(None);
             }
@@ -416,6 +447,7 @@ impl MenuController {
         let state = self.ivars();
         state.nearby.take();
         state.nearby_failed.set(false);
+        state.retry_nearby_at.set(None);
         if !state.nearby_enabled.get() {
             return;
         }
@@ -435,6 +467,38 @@ impl MenuController {
                 }
             }
         }
+    }
+
+    fn repair_nearby(&self) {
+        let state = self.ivars();
+        if !state.nearby_enabled.get() {
+            return;
+        }
+        let failed = state.nearby_failed.get()
+            || state
+                .nearby
+                .borrow()
+                .as_ref()
+                .is_some_and(mac_peer::Nearby::unavailable);
+        if !failed {
+            return;
+        }
+        let now = Instant::now();
+        if state
+            .retry_nearby_at
+            .get()
+            .is_some_and(|deadline| now < deadline)
+        {
+            return;
+        }
+        if state.nearby_failed.get() {
+            self.refresh_nearby();
+        } else if let Some(nearby) = state.nearby.borrow_mut().as_mut() {
+            nearby.repair(state.runtime.handle());
+        }
+        state
+            .retry_nearby_at
+            .set(Some(now + Duration::from_secs(5)));
     }
 
     fn needs_accessibility(&self) -> bool {
@@ -504,6 +568,7 @@ impl MenuController {
 
     fn stop(&self) {
         let state = self.ivars();
+        state.power_notifications.take();
         self.stop_handoff();
         if let Some(capture) = state.nearby_diagnostic.take() {
             capture.abort();

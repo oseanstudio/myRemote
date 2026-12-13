@@ -5,7 +5,7 @@ use std::sync::atomic::Ordering;
 use std::sync::{Arc, Weak};
 use std::time::Duration;
 
-use ed25519_dalek::{Signature, Signer, SigningKey, VerifyingKey};
+use ed25519_dalek::{Signature, Signer, VerifyingKey};
 use rand::rngs::OsRng;
 use sha2::{Digest, Sha256};
 use tokio::io::{AsyncWrite, AsyncWriteExt};
@@ -234,7 +234,6 @@ pub(crate) struct CompanionSession {
     device_name: Arc<str>,
     advertised_port: Option<u16>,
     mode: TrackpadMode,
-    signing_key: SigningKey,
     setup: Option<(SrpServer, u64)>,
     setup_proved: bool,
     pending_verify: Option<PendingVerification>,
@@ -249,6 +248,7 @@ pub(crate) struct CompanionSession {
     current_identifier: Option<String>,
     remote_session_id: u32,
     keyboard_subscribed: bool,
+    keyboard_probes: JoinSet<Option<u64>>,
     keyboard: Option<KeyboardSession>,
     keyboard_edit_scope: Option<KeyboardEditScope>,
     focus_missing: bool,
@@ -284,7 +284,6 @@ impl CompanionSession {
         let session = Self {
             writer: Box::new(writer),
             input,
-            signing_key: SigningKey::from_bytes(&pairing.private_key),
             pairing,
             device_name,
             advertised_port,
@@ -303,6 +302,7 @@ impl CompanionSession {
             current_identifier: None,
             remote_session_id: 0,
             keyboard_subscribed: false,
+            keyboard_probes: JoinSet::new(),
             keyboard: None,
             keyboard_edit_scope: None,
             focus_missing: false,
@@ -338,7 +338,8 @@ impl CompanionSession {
             RemoteState::Connected | RemoteState::ReceivingInput => Some(Duration::from_secs(3600)),
             // A paired phone may reopen Remote on the same authenticated connection.
             RemoteState::Closed => Some(Duration::from_secs(3600)),
-            RemoteState::Waiting if self.watches_keyboard_focus() => {
+            // Rapport can preflight system info well before the user opens Remote.
+            RemoteState::Waiting if self.background_probe || self.watches_keyboard_focus() => {
                 Some(Duration::from_secs(3600))
             }
             RemoteState::Waiting if self.is_verified() => Some(Duration::from_secs(60)),
@@ -606,15 +607,17 @@ impl CompanionSession {
             shared,
         );
         let server_id = self.pairing.identifier.as_bytes();
-        let server_public = self.signing_key.verifying_key().to_bytes();
+        let server_public = self.pairing.signing_key.verifying_key().to_bytes();
         let signature = self
+            .pairing
             .signing_key
             .sign(&[&accessory_x[..], server_id, &server_public].concat());
         let extra = Value::dict(vec![
             Value::kv(
                 "altIRK",
                 Value::Bytes(
-                    hkdf_expand("myRemote", "altIRK", &self.pairing.private_key)[..16].to_vec(),
+                    hkdf_expand("myRemote", "altIRK", self.pairing.signing_key.as_bytes())[..16]
+                        .to_vec(),
                 ),
             ),
             Value::kv("accountID", Value::str(&self.pairing.identifier)),
@@ -653,6 +656,7 @@ impl CompanionSession {
         let shared = shared.to_bytes();
         let server_id = self.pairing.identifier.as_bytes();
         let signature = self
+            .pairing
             .signing_key
             .sign(&[&server_public[..], server_id, &client_public].concat());
         let reply = tlv::write(&[
@@ -800,6 +804,7 @@ impl CompanionSession {
                     if self.current_identifier.as_deref() == Some("_sessionStop") {
                         self.keyboard_subscribed = false;
                     }
+                    self.keyboard_probes = JoinSet::new();
                     self.playback = None;
                     self.seek_hold = None;
                     self.media_commands = None;
@@ -809,6 +814,10 @@ impl CompanionSession {
                         self.send_event("_tiStopped", None, None).await?;
                     }
                     self.stop_remote();
+                    if let Some(controller) = self.controller {
+                        self.pairing
+                            .mark_remote_closed(controller, self.connection_number);
+                    }
                     self.last_click = None;
                     self.suppress_select_until = None;
                     self.pairing.set_connection_status("iPhone remote closed");
@@ -855,6 +864,10 @@ impl CompanionSession {
                 }
             }
             Some("_interest") => {
+                // Rapport also sends subscriptions as events, which have no reply.
+                if !is_event {
+                    self.send_response(xid, None, 0).await?;
+                }
                 if let Some(Value::Array(events)) = content.get("_regEvents") {
                     for event in events.iter().filter_map(Value::as_str) {
                         match event {
@@ -908,12 +921,19 @@ impl CompanionSession {
                     .fetch_add(1, Ordering::Relaxed);
                 self.keyboard_subscribed = true;
                 if !is_event {
-                    if let Ok(focused) =
-                        tokio::time::timeout(Duration::from_millis(100), self.focused_text_field())
-                            .await
-                    {
-                        self.update_keyboard(focused);
-                        self.focus_missing = false;
+                    if self.watches_keyboard_focus() {
+                        self.queue_keyboard_probe();
+                        // Return the field inline when available. A slow Accessibility
+                        // query can finish after the reply and publish its normal event.
+                        if let Ok(focus) = tokio::time::timeout(
+                            Duration::from_millis(15),
+                            self.keyboard_probe_result(),
+                        )
+                        .await
+                        {
+                            self.update_keyboard(focus);
+                            self.focus_missing = false;
+                        }
                     }
                     let payload = self.keyboard.as_ref().map(KeyboardSession::focus_payload);
                     if payload.is_some() {
@@ -934,6 +954,7 @@ impl CompanionSession {
             }
             Some("_tiStop") => {
                 self.keyboard_subscribed = false;
+                self.keyboard_probes = JoinSet::new();
                 self.keyboard_edit_scope = None;
                 self.update_keyboard(None);
                 if !is_event {
@@ -1059,17 +1080,6 @@ impl CompanionSession {
         self.queue_playback_action(action, Some(seek));
     }
 
-    async fn focused_text_field(&self) -> Option<u64> {
-        if !self.watches_keyboard_focus() {
-            return None;
-        }
-        let input = self.input.clone();
-        tokio::task::spawn_blocking(move || input.focused_text_field())
-            .await
-            .ok()
-            .flatten()
-    }
-
     fn update_keyboard(&mut self, focus: Option<u64>) {
         if self.keyboard.as_ref().map(|keyboard| keyboard.field) != focus {
             let controller = self
@@ -1089,9 +1099,20 @@ impl CompanionSession {
         }
     }
 
-    pub(crate) fn queue_keyboard_probe(&self, probes: &mut JoinSet<Option<u64>>) {
-        let input = self.input.clone();
-        probes.spawn_blocking(move || input.focused_text_field());
+    pub(crate) fn queue_keyboard_probe(&mut self) {
+        if self.keyboard_probes.is_empty() {
+            let input = self.input.clone();
+            self.keyboard_probes
+                .spawn_blocking(move || input.focused_text_field());
+        }
+    }
+
+    pub(crate) fn has_keyboard_probe(&self) -> bool {
+        !self.keyboard_probes.is_empty()
+    }
+
+    pub(crate) async fn keyboard_probe_result(&mut self) -> Option<u64> {
+        self.keyboard_probes.join_next().await?.ok().flatten()
     }
 
     pub(crate) async fn publish_keyboard_focus(&mut self, focus: Option<u64>) -> Result<()> {
@@ -1494,7 +1515,7 @@ impl CompanionSession {
     }
 
     fn claim_remote(&mut self) -> Result<()> {
-        if self.close_signal.is_some() {
+        if self.close_signal.is_some() || self.remote == RemoteState::Closed {
             let controller = self.controller.expect("encrypted connection was verified");
             if !self.pairing.claim_remote(
                 controller,
@@ -1927,6 +1948,59 @@ mod tests {
             self.received.send("seek").unwrap();
             self.resume.lock().unwrap().recv().is_ok()
         }
+    }
+
+    struct SlowFocus(Mutex<blocking::Receiver<()>>);
+
+    impl RemoteInput for SlowFocus {
+        fn button(&self, _: &str) {}
+
+        fn move_pointer(&self, _: f64, _: f64) {}
+
+        fn click(&self) {}
+
+        fn focused_text_field(&self) -> Option<u64> {
+            self.0.lock().unwrap().recv().ok().map(|()| 42)
+        }
+    }
+
+    #[tokio::test]
+    async fn a_slow_keyboard_probe_can_publish_focus_after_the_start_reply() {
+        let (resume, paused) = blocking::channel();
+        let directory = tempfile::tempdir().unwrap();
+        let pairing = Arc::new(PairingState::open(directory.path()).unwrap());
+        let (mut session, _replaced) = CompanionSession::new(
+            tokio::io::sink(),
+            Arc::new(SlowFocus(Mutex::new(paused))),
+            pairing,
+            "test".into(),
+            TrackpadMode::Mouse,
+            None,
+        );
+        session.controller = Some([1; 32]);
+        session.cipher = Some(CompanionCipher::new(&[0; 32], &[0; 32], 12).unwrap());
+
+        timeout(
+            Duration::from_secs(1),
+            session.handle_control(&Value::dict(vec![
+                Value::kv("_t", Value::Int(2)),
+                Value::kv("_i", Value::str("_tiStart")),
+                Value::kv("_x", Value::Int(1)),
+            ])),
+        )
+        .await
+        .expect("reply should finish while the focus probe is blocked")
+        .unwrap();
+        assert!(session.keyboard.is_none());
+        assert!(session.has_keyboard_probe());
+
+        resume.send(()).unwrap();
+        let focus = timeout(Duration::from_secs(1), session.keyboard_probe_result())
+            .await
+            .unwrap();
+        session.publish_keyboard_focus(focus).await.unwrap();
+        assert_eq!(session.keyboard.as_ref().unwrap().field, 42);
+        assert!(!session.has_keyboard_probe());
     }
 
     #[tokio::test]

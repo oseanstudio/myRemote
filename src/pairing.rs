@@ -6,10 +6,10 @@ use std::sync::atomic::{AtomicU32, AtomicU64, AtomicU8, Ordering};
 use std::sync::Mutex;
 use std::time::{Duration, Instant};
 
-use ed25519_dalek::VerifyingKey;
+use ed25519_dalek::{SigningKey, VerifyingKey};
 use rand::{rngs::OsRng, Rng, RngCore};
 use sha2::{Digest, Sha256};
-use tokio::sync::oneshot;
+use tokio::sync::{oneshot, watch};
 use uuid::Uuid;
 
 use crate::remote_keyboard::{KeyboardEditError, KeyboardField};
@@ -37,17 +37,19 @@ struct Pairing {
 pub struct PairingState {
     path: PathBuf,
     _lock: File,
-    pub(crate) private_key: [u8; 32],
+    pub(crate) signing_key: SigningKey,
     pub(crate) identifier: String,
     pub(crate) mac: [u8; 6],
     pairing: Mutex<Pairing>,
     remotes: Mutex<HashMap<[u8; 32], ActiveConnection>>,
+    pub(crate) suspended: watch::Sender<bool>,
     pub(crate) keyboard_fields: Mutex<KeyboardFields>,
     pub(crate) diagnostics: Diagnostics,
 }
 
 struct ActiveConnection {
     number: u64,
+    open: bool,
     close: oneshot::Sender<()>,
 }
 
@@ -122,7 +124,7 @@ impl PairingState {
         Ok(Self {
             path: path.to_owned(),
             _lock: lock,
-            private_key,
+            signing_key: SigningKey::from_bytes(&private_key),
             identifier,
             mac,
             pairing: Mutex::new(Pairing {
@@ -133,6 +135,7 @@ impl PairingState {
                 remotes_with_input: 0,
             }),
             remotes: Mutex::default(),
+            suspended: watch::channel(false).0,
             keyboard_fields: Mutex::default(),
             diagnostics: Diagnostics::default(),
         })
@@ -202,21 +205,43 @@ impl PairingState {
         close: &mut Option<oneshot::Sender<()>>,
     ) -> bool {
         let mut remotes = self.remotes.lock().unwrap();
-        if let Some(active) = remotes.get(&controller) {
-            if active.number >= number {
-                return active.number == number;
+        if let Some(active) = remotes.get_mut(&controller) {
+            if active.number == number {
+                active.open = true;
+                return true;
+            }
+            // A preverified socket can open Remote after the newer UI closes.
+            if active.open && active.number > number {
+                return false;
             }
         }
         let Some(close) = close.take() else {
             return false;
         };
-        if let Some(previous) = remotes.insert(controller, ActiveConnection { number, close }) {
+        if let Some(previous) = remotes.insert(
+            controller,
+            ActiveConnection {
+                number,
+                open: true,
+                close,
+            },
+        ) {
             self.diagnostics
                 .replaced_connections
                 .fetch_add(1, Ordering::Relaxed);
             let _ = previous.close.send(());
         }
         true
+    }
+
+    pub(crate) fn mark_remote_closed(&self, controller: [u8; 32], number: u64) {
+        let mut remotes = self.remotes.lock().unwrap();
+        if let Some(active) = remotes
+            .get_mut(&controller)
+            .filter(|active| active.number == number)
+        {
+            active.open = false;
+        }
     }
 
     pub(crate) fn release_remote(&self, controller: [u8; 32], number: u64) {
@@ -275,6 +300,19 @@ impl PairingState {
         } else {
             pairing.status
         }
+    }
+
+    pub fn set_companion_suspended(&self, suspended: bool) {
+        self.suspended.send_if_modified(|current| {
+            if *current == suspended {
+                return false;
+            }
+            if !suspended {
+                self.set_connection_status("Waiting for iPhone");
+            }
+            *current = suspended;
+            true
+        });
     }
 
     pub(crate) fn set_connection_status(&self, status: &'static str) {

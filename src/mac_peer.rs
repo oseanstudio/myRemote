@@ -68,6 +68,10 @@ unsafe extern "C" {
     fn nw_parameters_set_include_peer_to_peer(parameters: Raw, enabled: bool);
     fn nw_parameters_set_local_only(parameters: Raw, enabled: bool);
     fn nw_tcp_options_set_no_delay(options: Raw, enabled: bool);
+    fn nw_tcp_options_set_enable_keepalive(options: Raw, enabled: bool);
+    fn nw_tcp_options_set_keepalive_idle_time(options: Raw, seconds: u32);
+    fn nw_tcp_options_set_keepalive_interval(options: Raw, seconds: u32);
+    fn nw_tcp_options_set_keepalive_count(options: Raw, count: u32);
     fn nw_advertise_descriptor_create_bonjour_service(
         name: *const c_char,
         service: *const c_char,
@@ -123,6 +127,8 @@ impl Drop for NetworkObject {
 
 pub struct Nearby {
     listeners: Vec<Listener>,
+    queue: DispatchRetained<DispatchQueue>,
+    target: Arc<PeerTarget>,
 }
 
 impl Nearby {
@@ -133,7 +139,11 @@ impl Nearby {
             .into_iter()
             .map(|record| Listener::start(runtime, queue.clone(), target.clone(), record))
             .collect::<io::Result<Vec<_>>>()?;
-        Ok(Self { listeners })
+        Ok(Self {
+            listeners,
+            queue,
+            target,
+        })
     }
 
     fn ports(&self) -> Option<Vec<u16>> {
@@ -148,12 +158,20 @@ impl Nearby {
     }
 
     pub fn unavailable(&self) -> bool {
-        self.listeners.iter().any(|listener| {
-            matches!(
-                listener.state.load(Ordering::Acquire),
-                LISTENER_FAILED | LISTENER_CANCELLED
-            )
-        })
+        self.listeners.iter().any(Listener::failed)
+    }
+
+    pub fn repair(&mut self, runtime: &Handle) {
+        // Network.framework recovers waiting listeners itself. Terminal failures
+        // require a new listener, but other services may have active clients.
+        for (listener, record) in self.listeners.iter_mut().zip(self.target.records()) {
+            if listener.failed() {
+                match Listener::start(runtime, self.queue.clone(), self.target.clone(), record) {
+                    Ok(replacement) => *listener = replacement,
+                    Err(error) => tracing::warn!("Could not restart Nearby service: {error}"),
+                }
+            }
+        }
     }
 
     pub async fn wait_for_ports(&self) -> io::Result<Vec<u16>> {
@@ -181,6 +199,14 @@ struct Listener {
 }
 
 impl Listener {
+    fn failed(&self) -> bool {
+        self.task.is_finished()
+            || matches!(
+                self.state.load(Ordering::Acquire),
+                LISTENER_FAILED | LISTENER_CANCELLED
+            )
+    }
+
     fn start(
         runtime: &Handle,
         queue: DispatchRetained<DispatchQueue>,
@@ -192,6 +218,10 @@ impl Listener {
         let txt = crate::mac_bonjour::txt_record(&record.txt)?;
         let configure_tcp = RcBlock::new(|options: Raw| unsafe {
             nw_tcp_options_set_no_delay(options, true);
+            nw_tcp_options_set_enable_keepalive(options, true);
+            nw_tcp_options_set_keepalive_idle_time(options, 10);
+            nw_tcp_options_set_keepalive_interval(options, 2);
+            nw_tcp_options_set_keepalive_count(options, 3);
         });
 
         // Companion applies its existing encrypted session protocol over this TCP stream.
@@ -385,7 +415,10 @@ impl Connection {
                 );
             }
         }
-        response.recv().await.ok_or_else(closed)?
+        tokio::time::timeout(Duration::from_secs(5), response.recv())
+            .await
+            .map_err(|_| io::Error::new(io::ErrorKind::TimedOut, "Nearby send stalled"))?
+            .ok_or_else(closed)?
     }
 }
 

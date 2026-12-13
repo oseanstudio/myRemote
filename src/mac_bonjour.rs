@@ -5,14 +5,19 @@ use std::ptr::{null, null_mut};
 use std::sync::atomic::{AtomicBool, AtomicI32, Ordering};
 use std::sync::Arc;
 use std::thread::{self, JoinHandle};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use myremote::DiscoveryRecord;
 
 const PENDING: i32 = i32::MAX;
+const BAD_PARAM: i32 = -65540;
 const POLICY_DENIED: i32 = -65570;
 const SERVICE_UNAVAILABLE: i32 = -65563;
 const DEFUNCT_CONNECTION: i32 = -65569;
+const RETRY_MIN: Duration = Duration::from_millis(250);
+const RETRY_MAX: Duration = Duration::from_secs(5);
+const PERMISSION_RETRY: Duration = Duration::from_secs(15);
+const REGISTRATION_TIMEOUT: Duration = Duration::from_secs(10);
 type ServiceRef = *mut c_void;
 type RegisterCallback = unsafe extern "C" fn(
     ServiceRef,
@@ -58,7 +63,17 @@ pub enum Status {
 pub struct Bonjour {
     state: Arc<[AtomicI32]>,
     stop: Arc<AtomicBool>,
+    retry: RetryDiscovery,
     thread: Option<JoinHandle<()>>,
+}
+
+#[derive(Clone, Default)]
+pub struct RetryDiscovery(Arc<AtomicBool>);
+
+impl RetryDiscovery {
+    pub fn request(&self) {
+        self.0.store(true, Ordering::Relaxed);
+    }
 }
 
 impl Bonjour {
@@ -73,24 +88,32 @@ impl Bonjour {
             .map(|_| AtomicI32::new(PENDING))
             .collect();
         let stop = Arc::new(AtomicBool::new(false));
+        let retry = RetryDiscovery::default();
         let worker_state = state.clone();
         let worker_stop = stop.clone();
+        let worker_retry = retry.clone();
         let thread = thread::Builder::new()
             .name("myremote-bonjour".into())
             .spawn(move || {
-                while !worker_stop.load(Ordering::Relaxed) {
-                    process(interface, &name, &records, &worker_state, &worker_stop);
-                    if !needs_reconnect(&worker_state) || worker_stop.load(Ordering::Relaxed) {
-                        break;
-                    }
-                    thread::park_timeout(Duration::from_secs(2));
-                }
+                process(
+                    interface,
+                    &name,
+                    &records,
+                    &worker_state,
+                    &worker_stop,
+                    &worker_retry,
+                );
             })?;
         Ok(Self {
             state,
             stop,
+            retry,
             thread: Some(thread),
         })
+    }
+
+    pub fn retry_handle(&self) -> RetryDiscovery {
+        self.retry.clone()
     }
 
     pub fn status(&self) -> Status {
@@ -117,7 +140,6 @@ impl Drop for Bonjour {
     fn drop(&mut self) {
         self.stop.store(true, Ordering::Relaxed);
         if let Some(thread) = self.thread.take() {
-            thread.thread().unpark();
             let _ = thread.join();
         }
     }
@@ -154,66 +176,161 @@ impl Drop for Registration {
     }
 }
 
+struct Service<'a> {
+    record: &'a DiscoveryRecord,
+    status: &'a AtomicI32,
+    registration: Option<Registration>,
+    // The callback address must stay stable until the registration is deallocated.
+    reply: Box<AtomicI32>,
+    reply_due: Instant,
+    retry_at: Instant,
+    retry_delay: Duration,
+}
+
+impl Service<'_> {
+    fn retry_now(&mut self, now: Instant) {
+        if matches!(self.status.load(Ordering::Relaxed), 0 | BAD_PARAM) {
+            return;
+        }
+        self.registration = None;
+        self.retry_at = now;
+        self.retry_delay = RETRY_MIN;
+    }
+
+    fn expire_pending(&mut self, now: Instant) {
+        if self.registration.is_some()
+            && self.reply.load(Ordering::Relaxed) == PENDING
+            && now >= self.reply_due
+        {
+            tracing::debug!(
+                "No Bonjour registration reply for {}",
+                self.record.service_type
+            );
+            let status = self.status.load(Ordering::Relaxed);
+            self.failed(if status == POLICY_DENIED {
+                POLICY_DENIED
+            } else {
+                SERVICE_UNAVAILABLE
+            });
+        }
+    }
+
+    fn failed(&mut self, code: i32) {
+        self.status.store(code, Ordering::Relaxed);
+        self.registration = None;
+        let delay = if code == POLICY_DENIED {
+            // Keep the status visible and recover when Local Network access is granted.
+            PERMISSION_RETRY
+        } else {
+            let delay = self.retry_delay;
+            self.retry_delay = (delay * 2).min(RETRY_MAX);
+            delay
+        };
+        self.retry_at = Instant::now() + delay;
+    }
+}
+
 fn process(
     interface: u32,
     name: &CString,
     records: &[DiscoveryRecord],
     state: &[AtomicI32],
     stop: &AtomicBool,
+    retry: &RetryDiscovery,
 ) {
-    let mut services = Vec::new();
-    let mut sockets = Vec::new();
-    for (record, status) in records.iter().zip(state) {
-        status.store(PENDING, Ordering::Relaxed);
-        match register(interface, name, record, status) {
-            Ok(reference) => {
-                let fd = unsafe { DNSServiceRefSockFD(reference.0) };
-                if fd < 0 {
-                    status.store(SERVICE_UNAVAILABLE, Ordering::Relaxed);
-                    continue;
+    let mut services: Vec<_> = records
+        .iter()
+        .zip(state)
+        .map(|(record, status)| Service {
+            record,
+            status,
+            registration: None,
+            reply: Box::new(AtomicI32::new(PENDING)),
+            reply_due: Instant::now(),
+            retry_at: Instant::now(),
+            retry_delay: RETRY_MIN,
+        })
+        .collect();
+    let mut sockets = Vec::with_capacity(services.len());
+    while !stop.load(Ordering::Relaxed) {
+        sockets.clear();
+        let retry_requested = retry.0.swap(false, Ordering::Relaxed);
+        let now = Instant::now();
+        for service in &mut services {
+            if retry_requested {
+                service.retry_now(now);
+            }
+            service.expire_pending(now);
+            if service.registration.is_none()
+                && service.status.load(Ordering::Relaxed) != BAD_PARAM
+                && now >= service.retry_at
+            {
+                service.reply.store(PENDING, Ordering::Relaxed);
+                match register(interface, name, service.record, &service.reply) {
+                    Ok(registration) => {
+                        service.registration = Some(registration);
+                        service.reply_due = Instant::now() + REGISTRATION_TIMEOUT;
+                    }
+                    Err(code) => {
+                        tracing::debug!(
+                            "Bonjour rejected {} with error {code}",
+                            service.record.service_type
+                        );
+                        service.failed(code);
+                    }
                 }
-                sockets.push(libc::pollfd {
-                    fd,
-                    events: libc::POLLIN,
-                    revents: 0,
+            }
+            let fd = service
+                .registration
+                .as_ref()
+                .map_or(-1, |registration| unsafe {
+                    DNSServiceRefSockFD(registration.0)
                 });
-                services.push((reference, status));
+            if fd < 0 && service.registration.is_some() {
+                service.failed(SERVICE_UNAVAILABLE);
             }
-            Err(code) => {
-                status.store(code, Ordering::Relaxed);
-                tracing::debug!("Bonjour rejected {} with error {code}", record.service_type);
-            }
+            sockets.push(libc::pollfd {
+                fd,
+                events: libc::POLLIN,
+                revents: 0,
+            });
         }
-    }
-    while !stop.load(Ordering::Relaxed)
-        && !needs_reconnect(state)
-        && sockets.iter().any(|socket| socket.fd >= 0)
-    {
+
         // The registration callbacks run synchronously on this thread while we own the refs.
         let ready = unsafe { libc::poll(sockets.as_mut_ptr(), sockets.len() as libc::nfds_t, 125) };
         if ready < 0 {
             if io::Error::last_os_error().kind() == io::ErrorKind::Interrupted {
                 continue;
             }
-            for (_, status) in &services {
-                status.store(SERVICE_UNAVAILABLE, Ordering::Relaxed);
+            for service in &mut services {
+                if service.registration.is_some() {
+                    service.failed(SERVICE_UNAVAILABLE);
+                }
             }
-            break;
+            continue;
         }
-        for (socket, (reference, status)) in sockets.iter_mut().zip(&services) {
-            let error = if socket.revents & libc::POLLIN != 0 {
-                unsafe { DNSServiceProcessResult(reference.0) }
-            } else if socket.revents != 0 {
+        for (socket, service) in sockets.iter().zip(&mut services) {
+            let Some(registration) = &service.registration else {
+                continue;
+            };
+            let error = if socket.revents & (libc::POLLERR | libc::POLLHUP | libc::POLLNVAL) != 0 {
                 SERVICE_UNAVAILABLE
+            } else if socket.revents & libc::POLLIN != 0 {
+                unsafe { DNSServiceProcessResult(registration.0) }
             } else {
                 continue;
             };
             if error != 0 {
-                status.store(error, Ordering::Relaxed);
-            }
-            let code = status.load(Ordering::Relaxed);
-            if code != 0 && code != PENDING {
-                socket.fd = -1;
+                service.failed(error);
+            } else {
+                match service.reply.load(Ordering::Relaxed) {
+                    0 => {
+                        service.status.store(0, Ordering::Relaxed);
+                        service.retry_delay = RETRY_MIN;
+                    }
+                    PENDING => {}
+                    code => service.failed(code),
+                }
             }
         }
     }
@@ -223,27 +340,17 @@ fn daemon_disconnected(code: i32) -> bool {
     matches!(code, SERVICE_UNAVAILABLE | DEFUNCT_CONNECTION)
 }
 
-fn needs_reconnect(state: &[AtomicI32]) -> bool {
-    // Policy denial requires the user's approval in System Settings.
-    !state
-        .iter()
-        .any(|code| code.load(Ordering::Relaxed) == POLICY_DENIED)
-        && state
-            .iter()
-            .any(|code| daemon_disconnected(code.load(Ordering::Relaxed)))
-}
-
 fn register(
     interface: u32,
     name: &CString,
     record: &DiscoveryRecord,
-    status: &AtomicI32,
+    reply: &AtomicI32,
 ) -> Result<Registration, i32> {
-    let service_type = CString::new(record.service_type.as_str()).map_err(|_| -65540)?;
-    let txt = txt_record(&record.txt).map_err(|_| -65540)?;
+    let service_type = CString::new(record.service_type.as_str()).map_err(|_| BAD_PARAM)?;
+    let txt = txt_record(&record.txt).map_err(|_| BAD_PARAM)?;
     let mut reference = null_mut();
     // Local domain, system hostname, network byte order for the service port.
-    // status points into the owned Arc and outlives every DNSServiceRef.
+    // The service owns reply and keeps it alive until after DNSServiceRefDeallocate.
     let code = unsafe {
         DNSServiceRegister(
             &mut reference,
@@ -254,10 +361,10 @@ fn register(
             c"local.".as_ptr(),
             null(),
             record.port.to_be(),
-            u16::try_from(txt.len()).map_err(|_| -65540)?,
+            u16::try_from(txt.len()).map_err(|_| BAD_PARAM)?,
             txt.as_ptr().cast(),
             Some(registered),
-            (status as *const AtomicI32).cast_mut().cast(),
+            (reply as *const AtomicI32).cast_mut().cast(),
         )
     };
     if code == 0 {

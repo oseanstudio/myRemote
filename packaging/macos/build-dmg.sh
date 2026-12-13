@@ -20,7 +20,13 @@ lipo -create \
     "$target_dir/aarch64-apple-darwin/release/myremote" \
     "$target_dir/x86_64-apple-darwin/release/myremote" \
     -output "$app/Contents/MacOS/myremote"
-lipo "$app/Contents/MacOS/myremote" -verify_arch arm64 x86_64
+architectures="$(lipo -archs "$app/Contents/MacOS/myremote")"
+for arch in arm64 x86_64; do
+    if [[ " $architectures " != *" $arch "* ]]; then
+        echo "Missing $arch in universal binary ($architectures)" >&2
+        exit 1
+    fi
+done
 
 cp packaging/macos/Info.plist "$app/Contents/Info.plist"
 cp LICENSE "$app/Contents/Resources/"

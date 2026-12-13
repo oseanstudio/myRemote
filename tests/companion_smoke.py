@@ -121,8 +121,12 @@ ACCEPTED_WORD = base64.b64decode(
 
 
 @contextmanager
-def receiver(binary, state, *options, nearby=False):
-    network = ["--nearby"] if nearby else ["--ip", "127.0.0.1"]
+def receiver(binary, state, *options, nearby=False, default_network=False):
+    network = []
+    if nearby:
+        network = ["--nearby"]
+    elif not default_network:
+        network = ["--ip", "127.0.0.1"]
     process = subprocess.Popen(
         [binary, "--dry-run", "--verbose", *network,
          "--name", "myRemote smoke test", "--state-dir", state, *options],
@@ -530,6 +534,44 @@ async def exercise_two_phones(port, credentials, second_credentials, expect):
         second.stop()
 
 
+async def exercise_prewarmed_connection(port, credentials, expect):
+    standby = protocol(port, credentials)
+    foreground = protocol(port, credentials)
+    idle = []
+    try:
+        await standby.start()
+        standby._xid |= 0x80000000
+        await command(standby, "_systemInfo", {"_clFl": 128})
+        await foreground.start()
+        identity = await start_remote(foreground)
+        await command(foreground, "_interest", {"_regEvents": ["SystemStatus"]})
+        await command(foreground, "TVRCSessionStop", {})
+
+        # A phone can promote an older, preverified socket after closing a newer UI.
+        assert await start_remote(standby) == identity
+        await command(standby, "HIDCommand", {"HIDCommand": 4, "HIDButtonState": 2})
+        expect(r"^Received button right$")
+
+        # Speculative opens must leave both the live remote and a fresh login usable.
+        for _ in range(32):
+            _, writer = await asyncio.open_connection("127.0.0.1", port)
+            idle.append(writer)
+        await command(standby, "FetchAttentionState", {})
+        replacement = protocol(port, credentials)
+        try:
+            await asyncio.wait_for(replacement.start(), 2)
+            assert await start_remote(replacement) == identity
+            await command(replacement, "HIDCommand", {"HIDCommand": 4, "HIDButtonState": 2})
+            expect(r"^Received button right$")
+        finally:
+            replacement.stop()
+    finally:
+        for writer in idle:
+            writer.close()
+        standby.stop()
+        foreground.stop()
+
+
 async def exercise_reconnect(port, credentials, second_credentials, expect):
     original = protocol(port, credentials)
     replacement = protocol(port, credentials)
@@ -568,13 +610,14 @@ async def exercise_reconnect(port, credentials, second_credentials, expect):
 
         # A replaced socket's field must no longer accept edits.
         keyboard_edit(replacement, get_rti_input_text_payload(field, "expired"))
-        new_field = keyboard_id((await command(replacement, "_tiStart", {}))["_c"])
+        replacement_events = RemoteEvents(replacement, "_tiStarted", "_tiStopped")
+        focus = (await command(replacement, "_tiStart", {}))["_c"]
+        new_field = keyboard_id(focus or await replacement_events.expect("_tiStarted"))
         assert new_field != field
         keyboard_edit(replacement, get_rti_input_text_payload(new_field, "reconnected"))
         await command(replacement, "FetchAttentionState", {})
         assert expect(r"^Received (.*)$")[1] == "keyboard edit (0 backspaces, 0 deletes, 11 characters)"
 
-        replacement_events = RemoteEvents(replacement, "_tiStarted", "_tiStopped")
         await command(replacement, "TVRCSessionStop", {})
         await replacement_events.expect("_tiStopped")
         await command(replacement, "TVRCSessionStart", {"ProtocolVersionKey": "1.2"})
@@ -796,7 +839,7 @@ async def exercise_media(port, credentials, expect):
 
 
 async def exercise(binary, state):
-    with receiver(binary, state, "--pair") as (port, expect):
+    with receiver(binary, state, "--pair", default_network=True) as (port, expect):
         pin = int(expect(r"Pairing code (\d{4})")[1])
         await pair(port, (pin % 9000) + 1000, allowed=False)
         credentials = await pair(port, pin, allowed=True)
@@ -886,8 +929,9 @@ async def exercise(binary, state):
     with receiver(binary, state) as (port, expect):
         await exercise_two_phones(port, credentials, second_credentials, expect)
 
-    with receiver(binary, state) as (port, expect):
+    with receiver(binary, state, default_network=True) as (port, expect):
         await exercise_reconnect(port, credentials, second_credentials, expect)
+        await exercise_prewarmed_connection(port, credentials, expect)
 
     with receiver(binary, state) as (port, expect):
         await exercise_gestures(port, credentials, second_credentials, expect)

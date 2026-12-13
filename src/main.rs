@@ -4,8 +4,6 @@ use std::net::{IpAddr, Ipv4Addr};
 use std::path::PathBuf;
 use std::sync::Arc;
 
-#[cfg(not(target_os = "macos"))]
-use myremote::detect_local_ip;
 use myremote::{PairingState, Receiver, RemoteInput, TrackpadMode};
 
 mod input;
@@ -23,6 +21,8 @@ mod mac_login;
 mod mac_menu;
 #[cfg(target_os = "macos")]
 mod mac_peer;
+#[cfg(target_os = "macos")]
+mod mac_power;
 mod tailnet;
 #[cfg(any(windows, target_os = "linux"))]
 mod tray_menu;
@@ -353,16 +353,18 @@ async fn start_receiver(options: &Options) -> Result<ActiveReceiver, Box<dyn std
     }
     #[cfg(not(target_os = "macos"))]
     {
-        let ip = match options.ip {
-            Some(ip) => ip,
-            None => detect_local_ip()?,
-        };
-        let receiver =
-            Receiver::start(options.name.clone(), ip, state.clone(), options.mode, input).await?;
+        let receiver = Receiver::start(
+            options.name.clone(),
+            options.ip,
+            state.clone(),
+            options.mode,
+            input,
+        )
+        .await?;
         Ok(ActiveReceiver {
             state,
             receiver,
-            ip: ip.into(),
+            ip: options.ip.unwrap_or(Ipv4Addr::UNSPECIFIED).into(),
             tailnet: None,
         })
     }
@@ -398,7 +400,11 @@ async fn run(options: Options) -> Result<(), Box<dyn std::error::Error>> {
     } else {
         None
     };
-    println!("{} is listening on {}.", options.name, active.ip);
+    if active.ip.is_unspecified() {
+        println!("{} is listening on all local interfaces.", options.name);
+    } else {
+        println!("{} is listening on {}.", options.name, active.ip);
+    }
     if options.verbose {
         println!(
             "TCP ports   discovery {}   companion {}   AirPlay discovery {}",
@@ -472,12 +478,7 @@ impl Bridge {
             .map(IpAddr::V4)
             .unwrap_or(IpAddr::V6(std::net::Ipv6Addr::UNSPECIFIED));
         #[cfg(not(target_os = "macos"))]
-        let local_ip = match ip {
-            Some(ip) => ip,
-            None => detect_local_ip()?,
-        };
-        #[cfg(not(target_os = "macos"))]
-        let listen_ip = local_ip.into();
+        let listen_ip = ip.unwrap_or(Ipv4Addr::UNSPECIFIED).into();
         let receiver = Receiver::relay(listen_ip, remote, &mut catalog.records).await?;
         let port = catalog
             .records
@@ -497,8 +498,7 @@ impl Bridge {
         let receiver = {
             let mut receiver = receiver;
             let host = format!("myremote-bridge-{:016x}.local.", rand::random::<u64>());
-            if let Err(error) = receiver.advertise(&catalog.name, &host, local_ip, &catalog.records)
-            {
+            if let Err(error) = receiver.advertise(&catalog.name, &host, ip, &catalog.records) {
                 receiver.stop().await;
                 return Err(error.into());
             }
