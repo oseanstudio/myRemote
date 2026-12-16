@@ -202,6 +202,7 @@ impl PairingState {
         &self,
         controller: [u8; 32],
         number: u64,
+        explicit_start: bool,
         close: &mut Option<oneshot::Sender<()>>,
     ) -> bool {
         let mut remotes = self.remotes.lock().unwrap();
@@ -210,8 +211,10 @@ impl PairingState {
                 active.open = true;
                 return true;
             }
-            // A preverified socket can open Remote after the newer UI closes.
-            if active.open && active.number > number {
+            // Rapport can promote a socket it opened before the current one.
+            // A verified start is authoritative. Late input alone must never
+            // displace a newer, live session.
+            if !explicit_start && active.open && active.number > number {
                 return false;
             }
         }

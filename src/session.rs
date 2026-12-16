@@ -759,7 +759,7 @@ impl CompanionSession {
                     .get("_srvT")
                     .is_none_or(|service| service.as_str() == Some(REMOTE_SERVICE))
                 {
-                    self.claim_remote()?;
+                    self.claim_remote(true)?;
                     self.start_remote();
                 }
                 self.send_response(
@@ -773,7 +773,7 @@ impl CompanionSession {
                 .await?;
             }
             Some("TVRCSessionStart") => {
-                self.claim_remote()?;
+                self.claim_remote(true)?;
                 self.start_remote();
                 let version = content
                     .get("ProtocolVersionKey")
@@ -849,14 +849,14 @@ impl CompanionSession {
                 .await?;
             }
             Some("_hidC" | "HIDCommand") => {
-                self.claim_remote()?;
+                self.claim_remote(false)?;
                 if !is_event {
                     self.send_response(xid, None, 0).await?;
                 }
                 self.handle_hid_command(content, xid).await?;
             }
             Some("_hidT" | "HIDTouch") => {
-                self.claim_remote()?;
+                self.claim_remote(false)?;
                 let modern = self.current_identifier.as_deref() == Some("HIDTouch");
                 self.handle_touch(content, modern);
                 if !is_event {
@@ -1514,12 +1514,13 @@ impl CompanionSession {
         }
     }
 
-    fn claim_remote(&mut self) -> Result<()> {
+    fn claim_remote(&mut self, explicit_start: bool) -> Result<()> {
         if self.close_signal.is_some() || self.remote == RemoteState::Closed {
             let controller = self.controller.expect("encrypted connection was verified");
             if !self.pairing.claim_remote(
                 controller,
                 self.connection_number,
+                explicit_start,
                 &mut self.close_signal,
             ) {
                 return Err(std::io::Error::new(

@@ -3,6 +3,7 @@
 
 pub mod crypto;
 mod delegate;
+mod discovery;
 mod error;
 mod keyed_archive;
 pub mod opack;
@@ -19,7 +20,7 @@ pub use error::{Error, Result};
 pub use pairing::PairingState;
 pub use server::{detect_local_ip, DiscoveryRecord, Receiver, TAILNET_PORTS};
 #[cfg(target_os = "macos")]
-pub use server::{PeerTarget, PEER_AIRPLAY_SERVICE};
+pub use server::{PeerTarget, PendingConnections, MAX_CONNECTIONS, PEER_AIRPLAY_SERVICE};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[repr(u8)]

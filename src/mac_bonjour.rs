@@ -2,12 +2,16 @@ use std::ffi::{c_char, c_void, CString};
 use std::io;
 use std::net::Ipv4Addr;
 use std::ptr::{null, null_mut};
-use std::sync::atomic::{AtomicBool, AtomicI32, Ordering};
-use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, AtomicI32, AtomicU16, Ordering};
+use std::sync::{mpsc, Arc, Weak};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
 use myremote::DiscoveryRecord;
+
+// dns_sd.h: include peer-to-peer and AWDL on the default interface set.
+const INCLUDE_PEERS: u32 = 0x20000 | 0x100000;
+type PeerRoute = (DiscoveryRecord, Weak<AtomicU16>);
 
 const PENDING: i32 = i32::MAX;
 const BAD_PARAM: i32 = -65540;
@@ -64,6 +68,7 @@ pub struct Bonjour {
     state: Arc<[AtomicI32]>,
     stop: Arc<AtomicBool>,
     retry: RetryDiscovery,
+    routes: mpsc::Sender<Vec<PeerRoute>>,
     thread: Option<JoinHandle<()>>,
 }
 
@@ -92,6 +97,7 @@ impl Bonjour {
         let worker_state = state.clone();
         let worker_stop = stop.clone();
         let worker_retry = retry.clone();
+        let (routes, updates) = mpsc::channel();
         let thread = thread::Builder::new()
             .name("myremote-bonjour".into())
             .spawn(move || {
@@ -102,14 +108,22 @@ impl Bonjour {
                     &worker_state,
                     &worker_stop,
                     &worker_retry,
+                    updates,
                 );
             })?;
         Ok(Self {
             state,
             stop,
             retry,
+            routes,
             thread: Some(thread),
         })
+    }
+
+    // Only the current transport gets a Bonjour advertisement. The regular
+    // listener stays bound for cached LAN addresses and immediate fallback.
+    pub fn set_peer_routes(&self, routes: Vec<PeerRoute>) {
+        let _ = self.routes.send(routes);
     }
 
     pub fn retry_handle(&self) -> RetryDiscovery {
@@ -178,6 +192,8 @@ impl Drop for Registration {
 
 struct Service<'a> {
     record: &'a DiscoveryRecord,
+    peer: Option<PeerRoute>,
+    peer_port: u16,
     status: &'a AtomicI32,
     registration: Option<Registration>,
     // The callback address must stay stable until the registration is deallocated.
@@ -188,6 +204,22 @@ struct Service<'a> {
 }
 
 impl Service<'_> {
+    fn refresh_route(&mut self, now: Instant) {
+        let port = self
+            .peer
+            .as_ref()
+            .and_then(|(_, port)| port.upgrade())
+            .map_or(0, |port| port.load(Ordering::Acquire));
+        if port == self.peer_port {
+            return;
+        }
+        self.peer_port = port;
+        self.registration = None;
+        self.status.store(PENDING, Ordering::Relaxed);
+        self.retry_at = now;
+        self.retry_delay = RETRY_MIN;
+    }
+
     fn retry_now(&mut self, now: Instant) {
         if matches!(self.status.load(Ordering::Relaxed), 0 | BAD_PARAM) {
             return;
@@ -237,12 +269,15 @@ fn process(
     state: &[AtomicI32],
     stop: &AtomicBool,
     retry: &RetryDiscovery,
+    updates: mpsc::Receiver<Vec<PeerRoute>>,
 ) {
     let mut services: Vec<_> = records
         .iter()
         .zip(state)
         .map(|(record, status)| Service {
             record,
+            peer: None,
+            peer_port: 0,
             status,
             registration: None,
             reply: Box::new(AtomicI32::new(PENDING)),
@@ -256,7 +291,16 @@ fn process(
         sockets.clear();
         let retry_requested = retry.0.swap(false, Ordering::Relaxed);
         let now = Instant::now();
+        if let Some(routes) = updates.try_iter().last() {
+            for service in &mut services {
+                service.peer = routes
+                    .iter()
+                    .find(|(record, _)| record.service_type == service.record.service_type)
+                    .cloned();
+            }
+        }
         for service in &mut services {
+            service.refresh_route(now);
             if retry_requested {
                 service.retry_now(now);
             }
@@ -266,7 +310,14 @@ fn process(
                 && now >= service.retry_at
             {
                 service.reply.store(PENDING, Ordering::Relaxed);
-                match register(interface, name, service.record, &service.reply) {
+                let (record, flags) = match &mut service.peer {
+                    Some((peer, _)) if service.peer_port != 0 => {
+                        peer.port = service.peer_port;
+                        (&*peer, INCLUDE_PEERS)
+                    }
+                    _ => (service.record, 0),
+                };
+                match register(interface, flags, name, record, &service.reply) {
                     Ok(registration) => {
                         service.registration = Some(registration);
                         service.reply_due = Instant::now() + REGISTRATION_TIMEOUT;
@@ -342,6 +393,7 @@ fn daemon_disconnected(code: i32) -> bool {
 
 fn register(
     interface: u32,
+    flags: u32,
     name: &CString,
     record: &DiscoveryRecord,
     reply: &AtomicI32,
@@ -354,7 +406,7 @@ fn register(
     let code = unsafe {
         DNSServiceRegister(
             &mut reference,
-            0,
+            flags,
             interface,
             name.as_ptr(),
             service_type.as_ptr(),
@@ -401,5 +453,43 @@ unsafe extern "C" fn registered(
     unsafe { &*context.cast::<AtomicI32>() }.store(code, Ordering::Relaxed);
     if code != 0 {
         tracing::debug!("Bonjour callback returned error {code}");
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn bonjour_falls_back_to_lan_until_the_peer_listener_is_ready_again() {
+        let record = DiscoveryRecord {
+            service_type: "_companion-link._tcp".into(),
+            port: 49053,
+            txt: vec![],
+        };
+        let port = Arc::new(AtomicU16::new(49056));
+        let status = AtomicI32::new(0);
+        let now = Instant::now();
+        let mut service = Service {
+            record: &record,
+            peer: Some((record.clone(), Arc::downgrade(&port))),
+            peer_port: 0,
+            status: &status,
+            registration: None,
+            reply: Box::new(AtomicI32::new(PENDING)),
+            reply_due: now,
+            retry_at: now + RETRY_MAX,
+            retry_delay: RETRY_MAX,
+        };
+        for value in [49056, 0, 49056] {
+            port.store(value, Ordering::Release);
+            service.refresh_route(now);
+            assert_eq!(service.peer_port, value);
+            assert_eq!(service.retry_at, now);
+            assert_eq!(status.load(Ordering::Relaxed), PENDING);
+        }
+        drop(port);
+        service.refresh_route(now);
+        assert_eq!(service.peer_port, 0);
     }
 }

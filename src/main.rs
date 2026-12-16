@@ -328,7 +328,7 @@ async fn start_receiver(options: &Options) -> Result<ActiveReceiver, Box<dyn std
             .unwrap_or(IpAddr::V6(std::net::Ipv6Addr::UNSPECIFIED));
         let peer_target = options.ip.is_none().then(|| {
             Arc::new(myremote::PeerTarget::new(
-                mac_peer::nearby_name(&options.name),
+                options.name.clone(),
                 state.clone(),
                 options.mode,
                 input.clone(),
@@ -389,6 +389,7 @@ async fn run(options: Options) -> Result<(), Box<dyn std::error::Error>> {
             .as_ref()
             .ok_or("Nearby requires default network settings")?;
         let nearby = mac_peer::Nearby::start(&tokio::runtime::Handle::current(), target.clone())?;
+        nearby.publish(active.bonjour.as_ref().unwrap());
         if options.verbose {
             let ports = nearby.wait_for_ports().await?;
             println!(

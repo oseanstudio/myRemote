@@ -4,7 +4,13 @@ on:
   pull_request:
   workflow_dispatch:
   push:
+    branches: [main]
     tags: ['v*']
+
+# Serialize version selection and publication. PR builds never publish.
+concurrency:
+  group: myremote-${{ github.event_name == 'push' && 'publish' || github.run_id }}
+  cancel-in-progress: false
 
 permissions:
   contents: read
@@ -20,14 +26,18 @@ jobs:
       - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
         with:
           persist-credentials: false
+          fetch-depth: 0
       - run: python3 tests/check_public_source.py
+      - run: python3 tests/release_version.py
       - id: version
         shell: bash
         run: |
           set -euo pipefail
           version=$(python3 -c 'import tomllib; print(tomllib.load(open("Cargo.toml", "rb"))["package"]["version"])')
           [[ "$version" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]
-          if [[ "$GITHUB_REF_TYPE" == tag ]]; then
+          if [[ "$GITHUB_EVENT_NAME" == push && "$GITHUB_REF" == refs/heads/main ]]; then
+            version=$(python3 packaging/release_version.py select "$version" "$GITHUB_SHA")
+          elif [[ "$GITHUB_REF_TYPE" == tag ]]; then
             test "$GITHUB_REF_NAME" = "v$version"
           fi
           echo "version=$version" >> "$GITHUB_OUTPUT"
@@ -41,7 +51,7 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          - runner: macos-15
+          - runner: macos-15-intel
             package: macOS-Universal
           - runner: ubuntu-24.04
             package: Linux-x86_64
@@ -58,6 +68,14 @@ jobs:
       - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
         with:
           persist-credentials: false
+      - name: Set the updater version in the build checkout
+        shell: bash
+        run: |
+          if [[ "$RUNNER_OS" == Windows ]]; then
+            python packaging/release_version.py stamp "$VERSION"
+          else
+            python3 packaging/release_version.py stamp "$VERSION"
+          fi
       - run: rustup update stable
       - run: cargo fmt --all -- --check
       - run: cargo test --locked
@@ -128,7 +146,7 @@ jobs:
           if-no-files-found: error
 
   release:
-    if: startsWith(github.ref, 'refs/tags/v')
+    if: github.event_name == 'push' && (github.ref == 'refs/heads/main' || startsWith(github.ref, 'refs/tags/v'))
     needs: [prepare, build]
     runs-on: ubuntu-24.04
     timeout-minutes: 10
@@ -163,15 +181,25 @@ jobs:
             sha256sum --check "$package.sha256"
             assets+=("$package")
           done
+          if [[ "$GITHUB_REF" == refs/heads/main ]]; then
+            head=$(gh api "repos/$GH_REPO/commits/main" --jq .sha)
+            if [[ "$head" != "$GITHUB_SHA" ]]; then
+              echo "A newer push superseded this release."
+              exit 0
+            fi
+            target=$(gh api "repos/$GH_REPO/git/matching-refs/tags/$tag" --jq ".[] | select(.ref == \"refs/tags/$tag\") | .object.sha")
+            [[ -z "$target" || "$target" == "$GITHUB_SHA" ]]
+          fi
           if draft=$(gh release view "$tag" --json isDraft --jq .isDraft 2>/dev/null); then
             if [[ "$draft" == false ]]; then exit 0; fi
             gh release upload "$tag" "${assets[@]}" --clobber
           else
-            gh release create "$tag" "${assets[@]}" --verify-tag --draft --title "myRemote $VERSION_LABEL" \
+            gh release create "$tag" "${assets[@]}" --target "$GITHUB_SHA" --draft --title "myRemote $VERSION_LABEL" \
               --notes "Includes a universal macOS DMG (ad-hoc signed), Linux AppImages, and a Windows x64 ZIP. If you are running 0.2.1, download and install this version once to switch to GitHub's built-in asset verification. See the [setup guide](https://github.com/$GH_REPO/blob/$tag/docs/setup.md) for permissions and pairing."
           fi
-          uploaded=$(gh release view "$tag" --json assets --jq '.assets[].name')
+          uploaded=$(gh release view "$tag" --json assets --jq '.assets[] | [.name, .digest] | @tsv' )
           for asset in "${assets[@]}"; do
-            grep -Fxq "$asset" <<< "$uploaded"
+            digest=$(cut -d ' ' -f 1 "$asset.sha256")
+            grep -Fxq "$asset"$'\t'"sha256:$digest" <<< "$uploaded"
           done
           gh release edit "$tag" --draft=false --latest

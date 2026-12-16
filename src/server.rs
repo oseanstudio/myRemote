@@ -9,7 +9,7 @@ use mdns_sd::{DaemonEvent, IfKind, IfPredicate, ServiceDaemon, ServiceInfo};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use socket2::{Domain, Protocol, SockRef, Socket, TcpKeepalive, Type};
-use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, BufReader};
+use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, BufReader};
 use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::oneshot;
 use tokio::task::{JoinHandle, JoinSet};
@@ -21,7 +21,7 @@ use crate::session::{CompanionSession, DEVICE_MODEL, SOURCE_VERSION};
 use crate::{Error, PairingState, RemoteInput, Result, TrackpadMode};
 
 const MAX_FRAME_SIZE: usize = 64 * 1024;
-const MAX_CONNECTIONS: usize = 32;
+pub const MAX_CONNECTIONS: usize = 32;
 const COMPANION_FLAGS: u32 = 0x36782;
 #[cfg(target_os = "macos")]
 const COMPANION_AWDL_CONNECT: u32 = 0x800;
@@ -88,13 +88,19 @@ impl PeerTarget {
         &self.name
     }
 
-    pub async fn serve(&self, service: &str, stream: tokio::io::DuplexStream, port: u16) {
+    pub async fn serve(
+        &self,
+        service: &str,
+        stream: tokio::io::DuplexStream,
+        port: u16,
+        displaced: oneshot::Receiver<()>,
+    ) {
         match service {
             "_companion-link._tcp" => {
                 let (reader, writer) = tokio::io::split(stream);
                 if let Err(error) = run_session(
                     (reader, writer),
-                    None,
+                    Some(displaced),
                     self.input.clone(),
                     self.pairing.clone(),
                     self.name.clone(),
@@ -107,9 +113,11 @@ impl PeerTarget {
                 }
             }
             "_airplay._tcp" | PEER_AIRPLAY_SERVICE => {
-                respond_to_discovery(stream, true, &self.pairing).await;
+                respond_to_discovery(stream, true, &self.pairing, &self.name).await;
             }
-            "_mediaremotetv._tcp" => respond_to_discovery(stream, false, &self.pairing).await,
+            "_mediaremotetv._tcp" => {
+                respond_to_discovery(stream, false, &self.pairing, &self.name).await
+            }
             _ => {}
         }
     }
@@ -283,13 +291,24 @@ impl Receiver {
             airplay.local_addr()?.port(),
         ];
         let records = discovery_records(&name, &pairing, ports, COMPANION_FLAGS);
+        let name: Arc<str> = name.into();
         let listeners = vec![
-            tokio::spawn(discovery_endpoint(mrp, false, pairing.clone())),
-            tokio::spawn(discovery_endpoint(airplay, true, pairing.clone())),
+            tokio::spawn(discovery_endpoint(
+                mrp,
+                false,
+                pairing.clone(),
+                name.clone(),
+            )),
+            tokio::spawn(discovery_endpoint(
+                airplay,
+                true,
+                pairing.clone(),
+                name.clone(),
+            )),
             tokio::spawn(companion_endpoint(
                 companion,
                 (!fixed_ports).then_some(ports[1]),
-                name.into(),
+                name,
                 pairing,
                 mode,
                 input,
@@ -405,7 +424,7 @@ fn discovery_records(
     let rp_hn = alias("rpHN:", 6);
     let rp_ad = alias("rpAD:", 6);
     let rp_hi = alias("rpHI:", 6);
-    let airplay_key = alias("pk:", 16).to_ascii_lowercase();
+    let airplay_key = hex::encode(identity.signing_key.verifying_key().as_bytes());
     let companion_flags = format!("0x{companion_flags:X}");
     let mrp = [
         ("Name", name),
@@ -474,15 +493,21 @@ async fn relay_endpoint(listener: TcpListener, destination: SocketAddr) {
     }
 }
 
-async fn discovery_endpoint(listener: TcpListener, airplay: bool, pairing: Arc<PairingState>) {
+async fn discovery_endpoint(
+    listener: TcpListener,
+    airplay: bool,
+    pairing: Arc<PairingState>,
+    name: Arc<str>,
+) {
     let mut clients = JoinSet::new();
     loop {
         tokio::select! {
             Some(_) = clients.join_next(), if !clients.is_empty() => {}
             (stream, _) = accept(&listener), if clients.len() < MAX_CONNECTIONS => {
                 let pairing = pairing.clone();
+                let name = name.clone();
                 clients.spawn(async move {
-                    respond_to_discovery(stream, airplay, &pairing).await;
+                    respond_to_discovery(stream, airplay, &pairing, &name).await;
                 });
             }
         }
@@ -490,32 +515,26 @@ async fn discovery_endpoint(listener: TcpListener, airplay: bool, pairing: Arc<P
 }
 
 async fn respond_to_discovery(
-    mut stream: impl AsyncRead + AsyncWrite + Unpin,
+    stream: impl AsyncRead + AsyncWrite + Unpin,
     airplay: bool,
     pairing: &PairingState,
+    name: &str,
 ) {
-    if !airplay {
-        pairing
-            .diagnostics
-            .media_probes
-            .fetch_add(1, Ordering::Relaxed);
-        // Keep the discovery connection open while it is active.
-        // Desktop input only comes through the Companion listener.
-        let mut buffer = [0; 1024];
-        while let Ok(Ok(1..)) = timeout(Duration::from_secs(60), stream.read(&mut buffer)).await {}
-        return;
-    }
-    pairing
-        .diagnostics
-        .airplay_probes
-        .fetch_add(1, Ordering::Relaxed);
+    let probes = if airplay {
+        &pairing.diagnostics.airplay_probes
+    } else {
+        &pairing.diagnostics.media_probes
+    };
+    probes.fetch_add(1, Ordering::Relaxed);
+    // Discovery exposes public metadata only. Input and pairing always require Companion.
     let _ = timeout(Duration::from_secs(3), async {
-        let mut buffer = [0; 1024];
-        if stream.read(&mut buffer).await? > 0 {
-            stream.write_all(b"HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\nContent-Length: 2\r\nConnection: close\r\n\r\nOK").await?;
+        if airplay {
+            crate::discovery::airplay(stream, pairing, name).await
+        } else {
+            crate::discovery::media_remote(stream, pairing, name).await
         }
-        Ok::<_, io::Error>(())
-    }).await;
+    })
+    .await;
 }
 
 async fn companion_endpoint(
@@ -527,21 +546,13 @@ async fn companion_endpoint(
     input: Arc<dyn RemoteInput>,
 ) {
     let mut clients = JoinSet::new();
-    let mut idle = VecDeque::<oneshot::Sender<()>>::new();
+    let mut pending = PendingConnections::default();
     loop {
         tokio::select! {
             biased;
             Some(_) = clients.join_next(), if !clients.is_empty() => {}
             (stream, peer) = accept(&listener), if clients.len() <= MAX_CONNECTIONS => {
-                idle.retain(|sender| !sender.is_closed());
-                // A burst of speculative TCP opens must not make an actual
-                // handshake wait for their idle timeouts. Only sockets that
-                // have yet to send a complete header are eligible to yield.
-                if clients.len() == MAX_CONNECTIONS && !displace_idle_connection(&mut idle) {
-                    continue;
-                }
-                let (cancel, displaced) = oneshot::channel();
-                idle.push_back(cancel);
+                let Some(displaced) = pending.admit(clients.len()) else { continue };
                 let (name, pairing, input) = (name.clone(), pairing.clone(), input.clone());
                 clients.spawn(async move {
                     let result = match configure_tcp(&stream) {
@@ -557,13 +568,21 @@ async fn companion_endpoint(
     }
 }
 
-fn displace_idle_connection(idle: &mut VecDeque<oneshot::Sender<()>>) -> bool {
-    while let Some(oldest) = idle.pop_front() {
-        if oldest.send(()).is_ok() {
-            return true;
+/// Bound speculative opens on both TCP transports. Under pressure the oldest
+/// socket still waiting for its first header yields to a new connection.
+#[derive(Default)]
+pub struct PendingConnections(VecDeque<oneshot::Sender<()>>);
+
+impl PendingConnections {
+    pub fn admit(&mut self, active: usize) -> Option<oneshot::Receiver<()>> {
+        self.0.retain(|sender| !sender.is_closed());
+        if active >= MAX_CONNECTIONS {
+            while self.0.pop_front()?.send(()).is_err() {}
         }
+        let (cancel, displaced) = oneshot::channel();
+        self.0.push_back(cancel);
+        Some(displaced)
     }
-    false
 }
 
 async fn accept(listener: &TcpListener) -> (TcpStream, SocketAddr) {
@@ -715,6 +734,7 @@ mod tests {
     use crate::tlv::{self, tags};
     use crate::FrameType;
     use std::collections::BTreeMap;
+    use tokio::io::AsyncWriteExt;
 
     struct NoInput;
 

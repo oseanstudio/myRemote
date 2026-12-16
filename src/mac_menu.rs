@@ -443,9 +443,25 @@ impl MenuController {
         }
     }
 
+    fn publish_nearby(&self, nearby: Option<&mac_peer::Nearby>) {
+        if let Some(bonjour) = self
+            .ivars()
+            .active
+            .borrow()
+            .as_ref()
+            .and_then(|active| active.bonjour.as_ref())
+        {
+            match nearby {
+                Some(nearby) => nearby.publish(bonjour),
+                None => bonjour.set_peer_routes(Vec::new()),
+            }
+        }
+    }
+
     fn refresh_nearby(&self) {
         let state = self.ivars();
         state.nearby.take();
+        self.publish_nearby(None);
         state.nearby_failed.set(false);
         state.retry_nearby_at.set(None);
         if !state.nearby_enabled.get() {
@@ -459,6 +475,7 @@ impl MenuController {
         if let Some(target) = target {
             match mac_peer::Nearby::start(state.runtime.handle(), target) {
                 Ok(nearby) => {
+                    self.publish_nearby(Some(&nearby));
                     state.nearby.replace(Some(nearby));
                 }
                 Err(error) => {
@@ -495,6 +512,7 @@ impl MenuController {
             self.refresh_nearby();
         } else if let Some(nearby) = state.nearby.borrow_mut().as_mut() {
             nearby.repair(state.runtime.handle());
+            self.publish_nearby(Some(nearby));
         }
         state
             .retry_nearby_at

@@ -13,6 +13,9 @@ from tempfile import TemporaryDirectory
 from threading import Thread
 
 from pyatv import exceptions
+from pyatv.protocols.mrp import messages, protobuf
+from pyatv.settings import InfoSettings
+from pyatv.support.variant import write_variant
 from pyatv.auth.hap_srp import SRPAuthHandler
 from pyatv.conf import ManualService
 from pyatv.const import Protocol
@@ -153,7 +156,9 @@ def receiver(binary, state, *options, nearby=False, default_network=False):
     Thread(target=collect, daemon=True).start()
     try:
         pattern = r"^Nearby ports.*companion (\d+)" if nearby else r"^TCP ports.*companion (\d+)"
-        port = int(expect(pattern)[1])
+        match = expect(pattern)
+        port = int(match[1])
+        expect.ports = match.string
         yield port, expect
     finally:
         process.terminate()
@@ -534,6 +539,25 @@ async def exercise_two_phones(port, credentials, second_credentials, expect):
         second.stop()
 
 
+async def exercise_overlapping_start(port, credentials, expect):
+    # The phone can reopen Remote on a socket verified before a second socket
+    # opened. The previous UI does not always send a stop first.
+    standby = protocol(port, credentials)
+    foreground = protocol(port, credentials)
+    try:
+        await standby.start()
+        standby._xid |= 0x80000000
+        await command(standby, "_systemInfo", {"_clFl": 128})
+        await foreground.start()
+        await start_remote(foreground)
+        await command(standby, "TVRCSessionStart", {"ProtocolVersionKey": "1.2"})
+        await command(standby, "HIDCommand", {"HIDCommand": 4, "HIDButtonState": 2})
+        expect(r"^Received button right$")
+    finally:
+        standby.stop()
+        foreground.stop()
+
+
 async def exercise_prewarmed_connection(port, credentials, expect):
     standby = protocol(port, credentials)
     foreground = protocol(port, credentials)
@@ -838,6 +862,43 @@ async def exercise_media(port, credentials, expect):
         client.stop()
 
 
+async def discovery_probes(port_line, device):
+    media, airplay = map(int, re.search(r"discovery (\d+).*AirPlay discovery (\d+)", port_line).groups())
+    reader, writer = await asyncio.open_connection("127.0.0.1", media)
+    try:
+        request = messages.device_information(InfoSettings(), "test-phone")
+        request.identifier = "probe-1"
+        data = request.SerializeToString()
+        writer.write(write_variant(len(data)) + data)
+        await writer.drain()
+        size = 0
+        for shift in range(0, 21, 7):
+            byte = (await reader.readexactly(1))[0]
+            size |= (byte & 127) << shift
+            if byte < 128:
+                break
+        assert 0 < size <= 65536
+        reply = protobuf.ProtocolMessage.FromString(await reader.readexactly(size))
+        assert reply.identifier == request.identifier and not reply.errorCode
+        assert reply.type == protobuf.DEVICE_INFO_MESSAGE
+        info = protobuf.extract_inner(reply)
+        assert info.uniqueIdentifier == device[1] and info.name == "myRemote smoke test"
+    finally:
+        writer.close()
+    reader, writer = await asyncio.open_connection("127.0.0.1", airplay)
+    try:
+        writer.write(b"GET /info RTSP/1.0\r\nCSeq: 9\r\n\r\n")
+        await writer.drain()
+        headers = await reader.readuntil(b"\r\n\r\n")
+        assert headers.startswith(b"RTSP/1.0 200 OK\r\nCSeq: 9\r\n")
+        size = int(re.search(rb"Content-Length: (\d+)", headers)[1])
+        details = plistlib.loads(await reader.readexactly(size))
+        assert details["deviceID"] == device[0] and details["pi"] == device[1]
+        assert len(details["pk"]) == 32
+    finally:
+        writer.close()
+
+
 async def exercise(binary, state):
     with receiver(binary, state, "--pair", default_network=True) as (port, expect):
         pin = int(expect(r"Pairing code (\d{4})")[1])
@@ -848,6 +909,7 @@ async def exercise(binary, state):
         try:
             await client.start()
             identity, session_id = await start_remote(client)
+            await asyncio.wait_for(discovery_probes(expect.ports, identity), 2)
         finally:
             client.stop()
 
@@ -932,6 +994,7 @@ async def exercise(binary, state):
     with receiver(binary, state, default_network=True) as (port, expect):
         await exercise_reconnect(port, credentials, second_credentials, expect)
         await exercise_prewarmed_connection(port, credentials, expect)
+        await exercise_overlapping_start(port, credentials, expect)
 
     with receiver(binary, state) as (port, expect):
         await exercise_gestures(port, credentials, second_credentials, expect)
@@ -947,11 +1010,14 @@ async def exercise_nearby(binary, state):
         client = protocol(port, credentials)
         try:
             await client.start()
-            identity, _ = await start_remote(client, "myRemote smoke test · Nearby")
+            identity, _ = await start_remote(client)
+            await asyncio.wait_for(discovery_probes(expect.ports, identity), 2)
             await command(client, "_hidC", {"_hidC": 1, "_hBtS": 2})
             expect(r"^Received button up$")
         finally:
             client.stop()
+        await exercise_overlapping_start(port, credentials, expect)
+        await exercise_prewarmed_connection(port, credentials, expect)
     with receiver(binary, state) as (port, _):
         client = protocol(port, credentials)
         try:

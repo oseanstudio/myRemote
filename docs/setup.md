@@ -94,7 +94,7 @@ For another Mac player, create a shortcut named **myRemote Continue Playback** a
 
 The receiver uses Bonjour for discovery. On macOS, it advertises through the system Bonjour service and listens on IPv4 and IPv6 by default. On Windows and Linux, it listens on all IPv4 interfaces by default, including interfaces that come online after launch. Use `--ip` to limit discovery and connections to a specific local address. Guest Wi‑Fi and client isolation can block discovery.
 
-On macOS, **Beta → Nearby iPhone** in the menu enables experimental peer-to-peer Wi‑Fi alongside normal discovery. Keep Wi‑Fi and Bluetooth turned on on both devices. To test without a shared network, disconnect both devices from their Wi‑Fi networks while leaving the radios on, unplug Ethernet if connected, and open Apple TV Remote on the nearby iPhone. Look for the name ending in **· Nearby**. If prompted, use **Pair iPhone…** on the Mac. Apple TV Remote discovery and reconnection over this link need testing on an iPhone.
+On macOS, **Beta → Nearby iPhone** in the menu enables experimental peer-to-peer Wi‑Fi alongside normal discovery. Keep Wi‑Fi and Bluetooth turned on on both devices. To test without a shared network, disconnect both devices from their Wi‑Fi networks while leaving the radios on, unplug Ethernet if connected, and open Apple TV Remote on the nearby iPhone. Choose the same **myRemote** name on Wi‑Fi and Nearby. Both routes share the same pairing. The LAN listener remains available for cached addresses and takes over discovery if the peer listener becomes unavailable. If prompted, use **Pair iPhone…** on the Mac. Apple TV Remote discovery and reconnection over this link need testing on an iPhone.
 
 If the iPhone does not find myRemote, choose **Beta → Run Nearby Diagnostic…** with Nearby iPhone enabled. Start the check, approve the macOS administrator prompt if it appears, and open the Apple TV Remote device picker during the 30-second check. **Copy Summary** copies only packet counts for troubleshooting.
 
@@ -119,7 +119,7 @@ cargo test --locked
 cargo build --release --locked
 ```
 
-The executable is `target/release/myremote` on macOS and Linux, or `target\release\myremote.exe` on Windows. Pass `--menu` to launch the native interface from an unbundled binary. The [build and release workflow](../.github/workflows/build.yml) publishes a universal DMG, Linux AppImages, and Windows ZIPs when a version tag matches the version in `Cargo.toml`.
+The executable is `target/release/myremote` on macOS and Linux, or `target\release\myremote.exe` on Windows. Pass `--menu` to launch the native interface from an unbundled binary. The [build and release workflow](../.github/workflows/build.yml) publishes a universal DMG, Linux AppImages, and a Windows ZIP after the checks pass on a push to `main`. Bump the version in `Cargo.toml` and `Cargo.lock` for a named release. If the declared version has already shipped, the workflow selects the next patch version and stamps it into the build checkout. Retrying the latest release reuses its tag. Pull requests and manual test builds do not publish.
 
 An optional interoperability test runs against independent Companion clients and uses the receiver’s dry-run input backend. It checks pairing, reconnection, rejection of unpaired input, simultaneous controllers, and keyboard focus and edits. Use the path to your platform’s binary.
 

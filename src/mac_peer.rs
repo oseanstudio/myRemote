@@ -10,7 +10,9 @@ use std::time::Duration;
 
 use block2::{Block, RcBlock};
 use dispatch2::{DispatchData, DispatchQueue, DispatchRetained};
-use myremote::{DiscoveryRecord, PeerTarget, PEER_AIRPLAY_SERVICE};
+use myremote::{
+    DiscoveryRecord, PeerTarget, PendingConnections, MAX_CONNECTIONS, PEER_AIRPLAY_SERVICE,
+};
 use tokio::io::{AsyncReadExt, AsyncWriteExt, DuplexStream};
 use tokio::runtime::Handle;
 use tokio::sync::mpsc;
@@ -26,13 +28,8 @@ type SendCompletion = Block<dyn Fn(Raw)>;
 const LISTENER_READY: u32 = 2;
 const LISTENER_FAILED: u32 = 3;
 const LISTENER_CANCELLED: u32 = 4;
-const MAX_CONNECTIONS: usize = 32;
 const BUFFER: usize = 16 * 1024;
 const NEARBY_SUFFIX: &str = " · Nearby";
-
-pub fn nearby_name(name: &str) -> String {
-    nearby_instance("", name)
-}
 
 fn nearby_instance(prefix: &str, name: &str) -> String {
     let mut end = name.len().min(63 - NEARBY_SUFFIX.len() - prefix.len());
@@ -54,8 +51,7 @@ fn record_instance(name: &str, record: &DiscoveryRecord) -> io::Result<CString> 
         .map(|(_, value)| value.replace(':', ""))
         .filter(|value| value.len() == 12 && value.bytes().all(|byte| byte.is_ascii_hexdigit()))
         .ok_or_else(|| io::Error::other("Missing Nearby AirPlay device identifier"))?;
-    let stem = name.strip_suffix(NEARBY_SUFFIX).unwrap_or(name);
-    Ok(CString::new(nearby_instance(&format!("{id}@"), stem))?)
+    Ok(CString::new(nearby_instance(&format!("{id}@"), name))?)
 }
 
 #[link(name = "Network", kind = "framework")]
@@ -78,7 +74,7 @@ unsafe extern "C" {
         domain: *const c_char,
     ) -> Raw;
     fn nw_advertise_descriptor_set_txt_record(descriptor: Raw, txt: *const c_void, len: usize);
-    fn nw_listener_create(parameters: Raw) -> Raw;
+    fn nw_listener_create_with_port(port: *const c_char, parameters: Raw) -> Raw;
     fn nw_listener_get_port(listener: Raw) -> u16;
     fn nw_listener_set_queue(listener: Raw, queue: &DispatchQueue);
     fn nw_listener_set_advertise_descriptor(listener: Raw, descriptor: Raw);
@@ -144,6 +140,18 @@ impl Nearby {
             queue,
             target,
         })
+    }
+
+    pub fn publish(&self, bonjour: &crate::mac_bonjour::Bonjour) {
+        bonjour.set_peer_routes(
+            self.target
+                .records()
+                .into_iter()
+                .zip(&self.listeners)
+                .filter(|(record, _)| record.service_type != PEER_AIRPLAY_SERVICE)
+                .map(|(record, listener)| (record, Arc::downgrade(&listener.port)))
+                .collect(),
+        );
     }
 
     fn ports(&self) -> Option<Vec<u16>> {
@@ -213,9 +221,6 @@ impl Listener {
         target: Arc<PeerTarget>,
         record: DiscoveryRecord,
     ) -> io::Result<Self> {
-        let name = record_instance(target.name(), &record)?;
-        let service = CString::new(record.service_type.as_str())?;
-        let txt = crate::mac_bonjour::txt_record(&record.txt)?;
         let configure_tcp = RcBlock::new(|options: Raw| unsafe {
             nw_tcp_options_set_no_delay(options, true);
             nw_tcp_options_set_enable_keepalive(options, true);
@@ -235,12 +240,22 @@ impl Listener {
             nw_parameters_set_include_peer_to_peer(parameters.raw(), true);
             nw_parameters_set_local_only(parameters.raw(), true);
         }
+        // Keep the same destination across app restarts, even when the phone
+        // still has a cached service record. Allow a second receiver for tests.
+        let preferred = match record.service_type.as_str() {
+            "_mediaremotetv._tcp" => 49055,
+            "_companion-link._tcp" => 49056,
+            "_airplay._tcp" => 49057,
+            _ => 49058,
+        };
+        let port_name = if std::net::TcpListener::bind(("::", preferred)).is_ok() {
+            CString::new(preferred.to_string())?
+        } else {
+            CString::new("0")?
+        };
         let native = Arc::new(NetworkObject::from_owned(unsafe {
-            nw_listener_create(parameters.raw())
+            nw_listener_create_with_port(port_name.as_ptr(), parameters.raw())
         })?);
-        let descriptor = NetworkObject::from_owned(unsafe {
-            nw_advertise_descriptor_create_bonjour_service(name.as_ptr(), service.as_ptr(), null())
-        })?;
         let (incoming, accepted) = mpsc::channel(MAX_CONNECTIONS);
         let state = Arc::new(AtomicU32::new(0));
         let port = Arc::new(AtomicU16::new(0));
@@ -254,9 +269,11 @@ impl Listener {
                     if let Some(listener) = native.upgrade() {
                         port.store(
                             unsafe { nw_listener_get_port(listener.raw()) },
-                            Ordering::Relaxed,
+                            Ordering::Release,
                         );
                     }
+                } else {
+                    port.store(0, Ordering::Release);
                 }
                 if !error.is_null() {
                     tracing::debug!(
@@ -276,13 +293,26 @@ impl Listener {
         // Network.framework retains the queue, descriptor and copies each handler.
         // The descriptor copies its TXT bytes before returning.
         unsafe {
-            nw_advertise_descriptor_set_txt_record(
-                descriptor.raw(),
-                txt.as_ptr().cast(),
-                txt.len(),
-            );
             nw_listener_set_queue(native.raw(), &queue);
-            nw_listener_set_advertise_descriptor(native.raw(), descriptor.raw());
+            // Only the peer-specific service needs its own descriptor. Shared
+            // services are registered once by the native Bonjour worker.
+            if record.service_type == PEER_AIRPLAY_SERVICE {
+                let name = record_instance(target.name(), &record)?;
+                let service = CString::new(record.service_type.as_str())?;
+                let txt = crate::mac_bonjour::txt_record(&record.txt)?;
+                let descriptor =
+                    NetworkObject::from_owned(nw_advertise_descriptor_create_bonjour_service(
+                        name.as_ptr(),
+                        service.as_ptr(),
+                        null(),
+                    ))?;
+                nw_advertise_descriptor_set_txt_record(
+                    descriptor.raw(),
+                    txt.as_ptr().cast(),
+                    txt.len(),
+                );
+                nw_listener_set_advertise_descriptor(native.raw(), descriptor.raw());
+            }
             nw_listener_set_state_changed_handler(native.raw(), RcBlock::as_ptr(&state_notice));
             nw_listener_set_new_connection_handler(native.raw(), RcBlock::as_ptr(&new_connection));
             nw_listener_start(native.raw());
@@ -318,11 +348,14 @@ async fn serve(
     port: Arc<AtomicU16>,
 ) {
     let mut clients = JoinSet::new();
+    let mut pending = PendingConnections::default();
     loop {
         tokio::select! {
+            biased;
             Some(_) = clients.join_next(), if !clients.is_empty() => {}
-            connection = accepted.recv(), if clients.len() < MAX_CONNECTIONS => {
+            connection = accepted.recv(), if clients.len() <= MAX_CONNECTIONS => {
                 let Some(connection) = connection else { break };
+                let Some(displaced) = pending.admit(clients.len()) else { continue };
                 let service = service.clone();
                 let target = target.clone();
                 let port = port.load(Ordering::Relaxed);
@@ -332,7 +365,7 @@ async fn serve(
                 }
                 clients.spawn(async move {
                     let (transport, receiver) = tokio::io::duplex(BUFFER);
-                    tokio::join!(connection.transfer(transport), target.serve(&service, receiver, port));
+                    tokio::join!(connection.transfer(transport), target.serve(&service, receiver, port, displaced));
                 });
             }
         }
