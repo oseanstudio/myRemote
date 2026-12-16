@@ -86,6 +86,7 @@ impl Bonjour {
         name: &str,
         ip: Option<Ipv4Addr>,
         records: Vec<DiscoveryRecord>,
+        expect_routes: bool,
     ) -> io::Result<Self> {
         let interface = interface_index(ip)?;
         let name = CString::new(name)?;
@@ -98,6 +99,10 @@ impl Bonjour {
         let worker_stop = stop.clone();
         let worker_retry = retry.clone();
         let (routes, updates) = mpsc::channel();
+        if !expect_routes {
+            // A LAN-only receiver can advertise immediately.
+            let _ = routes.send(Vec::new());
+        }
         let thread = thread::Builder::new()
             .name("myremote-bonjour".into())
             .spawn(move || {
@@ -262,6 +267,22 @@ impl Service<'_> {
     }
 }
 
+fn initial_routes(updates: &mpsc::Receiver<Vec<PeerRoute>>, stop: &AtomicBool) -> Vec<PeerRoute> {
+    let budget = Duration::from_millis(250);
+    let deadline = Instant::now() + budget;
+    let routes = updates.recv_timeout(budget).unwrap_or_default();
+    while Instant::now() < deadline
+        && !stop.load(Ordering::Relaxed)
+        && routes.iter().any(|(_, port)| {
+            port.upgrade()
+                .is_some_and(|value| value.load(Ordering::Acquire) == 0)
+        })
+    {
+        thread::sleep(Duration::from_millis(2));
+    }
+    routes
+}
+
 fn process(
     interface: u32,
     name: &CString,
@@ -286,12 +307,16 @@ fn process(
             retry_delay: RETRY_MIN,
         })
         .collect();
+    // Resolve the first route before DNSServiceRegister. Publishing LAN first
+    // lets a fast resolver cache that port during Nearby startup. Wait only
+    // on the worker thread and keep LAN available if peer startup stalls.
+    let mut initial = Some(initial_routes(&updates, stop));
     let mut sockets = Vec::with_capacity(services.len());
     while !stop.load(Ordering::Relaxed) {
         sockets.clear();
         let retry_requested = retry.0.swap(false, Ordering::Relaxed);
         let now = Instant::now();
-        if let Some(routes) = updates.try_iter().last() {
+        if let Some(routes) = initial.take().into_iter().chain(updates.try_iter()).last() {
             for service in &mut services {
                 service.peer = routes
                     .iter()

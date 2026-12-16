@@ -336,7 +336,12 @@ async fn start_receiver(options: &Options) -> Result<ActiveReceiver, Box<dyn std
         });
         let (receiver, records) =
             Receiver::listen(options.name.clone(), ip, state.clone(), options.mode, input).await?;
-        match mac_bonjour::Bonjour::start(&options.name, options.ip, records) {
+        match mac_bonjour::Bonjour::start(
+            &options.name,
+            options.ip,
+            records,
+            peer_target.is_some() && (options.menu || options.nearby),
+        ) {
             Ok(bonjour) => Ok(ActiveReceiver {
                 state,
                 receiver,
@@ -488,7 +493,7 @@ impl Bridge {
             .unwrap()
             .port;
         #[cfg(target_os = "macos")]
-        let bonjour = match mac_bonjour::Bonjour::start(&catalog.name, ip, catalog.records) {
+        let bonjour = match mac_bonjour::Bonjour::start(&catalog.name, ip, catalog.records, false) {
             Ok(bonjour) => bonjour,
             Err(error) => {
                 receiver.stop().await;

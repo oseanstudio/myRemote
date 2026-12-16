@@ -227,7 +227,7 @@ async fn receive(setup: Setup) -> io::Result<()> {
     let pump = async {
         // Run registration in parallel with the listener, then announce readiness
         // only when Bonjour has accepted the record.
-        let bonjour = crate::mac_bonjour::Bonjour::start(&name, None, vec![record])?;
+        let bonjour = crate::mac_bonjour::Bonjour::start(&name, None, vec![record], false)?;
         let start = async {
             loop {
                 match bonjour.status() {

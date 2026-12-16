@@ -461,10 +461,10 @@ impl MenuController {
     fn refresh_nearby(&self) {
         let state = self.ivars();
         state.nearby.take();
-        self.publish_nearby(None);
         state.nearby_failed.set(false);
         state.retry_nearby_at.set(None);
         if !state.nearby_enabled.get() {
+            self.publish_nearby(None);
             return;
         }
         let target = state
@@ -479,6 +479,7 @@ impl MenuController {
                     state.nearby.replace(Some(nearby));
                 }
                 Err(error) => {
+                    self.publish_nearby(None);
                     tracing::warn!("Could not start Nearby iPhone: {error}");
                     state.nearby_failed.set(true);
                 }
