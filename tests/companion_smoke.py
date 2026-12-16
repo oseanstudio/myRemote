@@ -558,6 +558,47 @@ async def exercise_overlapping_start(port, credentials, expect):
         foreground.stop()
 
 
+async def exercise_background_return(port, credentials, expect):
+    # Alternate two previously active transports without another Pair Verify.
+    # Test the abrupt background case as well as an explicit TVRC close.
+    a, b = protocol(port, credentials), protocol(port, credentials)
+    extras = []
+    try:
+        await a.start()
+        await start_remote(a)
+        await command(a, "TVRCSessionStop", {})
+        await b.start()
+        await start_remote(b)
+        await command(b, "TVRCSessionStop", {})
+        for client, stale in [(a, b), (b, a), (a, b)]:
+            assert client.connection.connected
+            await command(client, "TVRCSessionStart", {"ProtocolVersionKey": "1.2"})
+            await command(stale, "HIDCommand", {"HIDCommand": 1, "HIDButtonState": 2})
+            await command(stale, "TVRCSessionStop", {})
+            await command(client, "HIDCommand", {"HIDCommand": 4, "HIDButtonState": 2})
+            assert expect(r"^Received (.*)$")[1] == "button right"
+
+        # New preflights cannot exhaust the listener or evict active input.
+        for n in range(6):
+            standby = protocol(port, credentials)
+            extras.append(standby)
+            await standby.start()
+            standby._xid = 100 + n
+            await command(standby, "_systemInfo", {"_clFl": 128})
+        async def oldest_retired():
+            while b.connection.connected or extras[0].connection.connected:
+                await asyncio.sleep(0.01)
+        await asyncio.wait_for(oldest_retired(), 2)
+        await command(a, "HIDCommand", {"HIDCommand": 4, "HIDButtonState": 2})
+        assert expect(r"^Received (.*)$")[1] == "button right"
+        await command(extras[-1], "TVRCSessionStart", {"ProtocolVersionKey": "1.2"})
+        await command(extras[-1], "HIDCommand", {"HIDCommand": 1, "HIDButtonState": 2})
+        assert expect(r"^Received (.*)$")[1] == "button up"
+    finally:
+        for client in [a, b, *extras]:
+            client.stop()
+
+
 async def exercise_prewarmed_connection(port, credentials, expect):
     standby = protocol(port, credentials)
     foreground = protocol(port, credentials)
@@ -625,12 +666,12 @@ async def exercise_reconnect(port, credentials, second_credentials, expect):
         _, replacement_id = await start_remote(replacement)
         assert original_id == replacement_id
 
-        async def wait_for_replacement():
-            while original.connection.connected:
-                await asyncio.sleep(0.01)
-
-        await asyncio.wait_for(wait_for_replacement(), timeout=1)
-        assert other.connection.connected
+        # A handoff retires the input state without closing the encrypted
+        # channel. A delayed input must not take focus back from replacement.
+        assert original.connection.connected and other.connection.connected
+        await command(original, "HIDCommand", {"HIDCommand": 1, "HIDButtonState": 2})
+        await command(replacement, "HIDCommand", {"HIDCommand": 4, "HIDButtonState": 2})
+        assert expect(r"^Received (.*)$")[1] == "button right"
 
         # A replaced socket's field must no longer accept edits.
         keyboard_edit(replacement, get_rti_input_text_payload(field, "expired"))
@@ -995,6 +1036,7 @@ async def exercise(binary, state):
         await exercise_reconnect(port, credentials, second_credentials, expect)
         await exercise_prewarmed_connection(port, credentials, expect)
         await exercise_overlapping_start(port, credentials, expect)
+        await exercise_background_return(port, credentials, expect)
 
     with receiver(binary, state) as (port, expect):
         await exercise_gestures(port, credentials, second_credentials, expect)
@@ -1017,6 +1059,7 @@ async def exercise_nearby(binary, state):
         finally:
             client.stop()
         await exercise_overlapping_start(port, credentials, expect)
+        await exercise_background_return(port, credentials, expect)
         await exercise_prewarmed_connection(port, credentials, expect)
     with receiver(binary, state) as (port, _):
         client = protocol(port, credentials)

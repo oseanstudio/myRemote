@@ -16,7 +16,7 @@ use tokio::task::{JoinHandle, JoinSet};
 use tokio::time::{timeout, timeout_at, Instant};
 use tracing::{debug, warn};
 
-use crate::pairing::PAIRING_WINDOW;
+use crate::pairing::{Role, PAIRING_WINDOW};
 use crate::session::{CompanionSession, DEVICE_MODEL, SOURCE_VERSION};
 use crate::{Error, PairingState, RemoteInput, Result, TrackpadMode};
 
@@ -629,14 +629,13 @@ async fn run_session(
         return Ok(());
     }
     let mut reader = BufReader::with_capacity(16 * 1024, reader);
-    let (mut session, replaced) =
+    let (mut session, changes) =
         CompanionSession::new(writer, input, pairing, name, mode, advertised_port);
     let result = tokio::select! {
         biased;
         // The desktop can close idle or active sockets before its network goes to sleep.
         _ = suspended.changed() => Ok(()),
-        _ = replaced => Ok(()),
-        result = read_session(&mut reader, &mut session, displaced) => result,
+        result = read_session(&mut reader, &mut session, displaced, changes) => result,
     };
     if let Err(error) = &result {
         session.report_disconnect(error);
@@ -648,6 +647,7 @@ async fn read_session(
     reader: &mut BufReader<impl AsyncRead + Unpin>,
     session: &mut CompanionSession,
     mut displaced: Option<oneshot::Receiver<()>>,
+    mut changes: tokio::sync::watch::Receiver<Role>,
 ) -> Result<()> {
     let auth_deadline = Instant::now() + PAIRING_WINDOW + Duration::from_secs(15);
     let mut focus_poll = tokio::time::interval(Duration::from_millis(250));
@@ -674,6 +674,16 @@ async fn read_session(
                     _ = async { displaced.as_mut().unwrap().await }, if displaced.is_some() => {
                         return Ok(());
                     }
+                    // Preserve a partial header and the independent encryption
+                    // counters when Remote moves to another verified socket.
+                    _ = changes.changed() => match *changes.borrow_and_update() {
+                        Role::Parked => {
+                            session.park();
+                            media_probes = JoinSet::new();
+                        }
+                        Role::Retired => return Ok(()),
+                        _ => {}
+                    },
                     // A buffered move or lift takes precedence over a local hold timer.
                     result = &mut read => {
                         result.map_err(|error| io::Error::new(io::ErrorKind::TimedOut, error))??;

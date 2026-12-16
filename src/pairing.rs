@@ -1,4 +1,4 @@
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, Write};
 use std::path::{Path, PathBuf};
@@ -9,7 +9,7 @@ use std::time::{Duration, Instant};
 use ed25519_dalek::{SigningKey, VerifyingKey};
 use rand::{rngs::OsRng, Rng, RngCore};
 use sha2::{Digest, Sha256};
-use tokio::sync::{oneshot, watch};
+use tokio::sync::watch;
 use uuid::Uuid;
 
 use crate::remote_keyboard::{KeyboardEditError, KeyboardField};
@@ -41,16 +41,27 @@ pub struct PairingState {
     pub(crate) identifier: String,
     pub(crate) mac: [u8; 6],
     pairing: Mutex<Pairing>,
-    remotes: Mutex<HashMap<[u8; 32], ActiveConnection>>,
+    remotes: Mutex<HashMap<[u8; 32], VecDeque<VerifiedConnection>>>,
     pub(crate) suspended: watch::Sender<bool>,
     pub(crate) keyboard_fields: Mutex<KeyboardFields>,
     pub(crate) diagnostics: Diagnostics,
 }
 
-struct ActiveConnection {
+// Rapport can return to an earlier encrypted connection. Retain a small
+// per-phone pool, independent of the listener and its LAN or Nearby route.
+const MAX_VERIFIED_PER_PHONE: usize = 4;
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub(crate) enum Role {
+    Ready,
+    Active,
+    Parked,
+    Retired,
+}
+
+struct VerifiedConnection {
     number: u64,
-    open: bool,
-    close: oneshot::Sender<()>,
+    role: watch::Sender<Role>,
 }
 
 type KeyboardFields = HashMap<([u8; 32], [u8; 16]), KeyboardField>;
@@ -58,6 +69,8 @@ type KeyboardFields = HashMap<([u8; 32], [u8; 16]), KeyboardField>;
 #[derive(Default)]
 pub(crate) struct Diagnostics {
     pub connections: AtomicU64,
+    // Volatile milestones only. Never store peer addresses, IDs or input payloads.
+    recent: Mutex<VecDeque<(Instant, u64, &'static str)>>,
     pub verified_connections: AtomicU32,
     pub verification_rejections: AtomicU32,
     pub replaced_connections: AtomicU32,
@@ -141,6 +154,37 @@ impl PairingState {
         })
     }
 
+    pub(crate) fn milestone(&self, socket: u64, stage: &'static str) {
+        let mut recent = self.diagnostics.recent.lock().unwrap();
+        if recent.len() == 12 {
+            recent.pop_front();
+        }
+        recent.push_back((Instant::now(), socket, stage));
+    }
+
+    pub fn connection_report(&self) -> String {
+        use std::fmt::Write;
+        let counters = &self.diagnostics;
+        let mut report = format!(
+            "Verified {} · Warm reopens {} · Timeouts {} · Protocol errors {}",
+            counters.verified_connections.load(Ordering::Relaxed),
+            counters.warm_reopens.load(Ordering::Relaxed),
+            counters.read_timeouts.load(Ordering::Relaxed),
+            counters.protocol_errors.load(Ordering::Relaxed)
+        );
+        let recent = counters.recent.lock().unwrap();
+        if recent.is_empty() {
+            report.push_str("\nNo incoming Remote connections yet.");
+        } else {
+            let now = Instant::now();
+            for (when, number, stage) in recent.iter() {
+                let age = now.duration_since(*when).as_secs_f32();
+                let _ = write!(report, "\n{age:.3}s ago · #{number} · {stage}");
+            }
+        }
+        report
+    }
+
     pub fn remote_diagnostics(&self) -> String {
         let counters = &self.diagnostics;
         let read = |counter: &AtomicU32| counter.load(Ordering::Relaxed);
@@ -162,7 +206,7 @@ impl PairingState {
             .map_or_else(|| "—".to_owned(), |version| version.to_string());
         let failed = |error: KeyboardEditError| read(&counters.keyboard_failures[error as usize]);
         format!(
-            "Companion sockets / verified: {} / {}\nStale sockets replaced / warm reopens: {} / {}\nLast socket → verified: {}\nLast verified → first Remote ready: {}\nVerify rejects / timeouts / protocol errors: {} / {} / {}\nMedia Remote / AirPlay probes: {} / {}\nKeyboard requests / fields offered: {} / {}\nKeyboard messages / decoded / matched / posted: {} / {} / {} / {}\nKeyboard composition updates / suggestions: {} / {}\nKeyboard envelope / archive / operation errors: {} / {} / {}\nKeyboard target / output errors / no edit: {} / {} / {}\nKeyboard session-scoped / scope rejected: {} / {}\nLast keyboard version: {keyboard_version}\nLast player advertised: {player}\nNative skip commands / Back presses: {} / {}\nDouble-click / triple-click / right-click events sent: {} / {} / {}",
+            "Companion sockets / verified: {} / {}\nSession handovers / warm reopens: {} / {}\nLast socket → verified: {}\nLast verified → first Remote ready: {}\nVerify rejects / timeouts / protocol errors: {} / {} / {}\nMedia Remote / AirPlay probes: {} / {}\nKeyboard requests / fields offered: {} / {}\nKeyboard messages / decoded / matched / posted: {} / {} / {} / {}\nKeyboard composition updates / suggestions: {} / {}\nKeyboard envelope / archive / operation errors: {} / {} / {}\nKeyboard target / output errors / no edit: {} / {} / {}\nKeyboard session-scoped / scope rejected: {} / {}\nLast keyboard version: {keyboard_version}\nLast player advertised: {player}\nNative skip commands / Back presses: {} / {}\nDouble-click / triple-click / right-click events sent: {} / {} / {}",
             counters.connections.load(Ordering::Relaxed),
             read(&counters.verified_connections),
             read(&counters.replaced_connections),
@@ -198,62 +242,79 @@ impl PairingState {
         )
     }
 
+    pub(crate) fn register_verified(
+        &self,
+        controller: [u8; 32],
+        number: u64,
+        role: watch::Sender<Role>,
+    ) {
+        let mut remotes = self.remotes.lock().unwrap();
+        let sockets = remotes.entry(controller).or_default();
+        if sockets.len() >= MAX_VERIFIED_PER_PHONE {
+            // Never displace the live remote to make room for a preflight.
+            if let Some(index) = sockets
+                .iter()
+                .position(|s| *s.role.borrow() != Role::Active)
+            {
+                sockets
+                    .remove(index)
+                    .unwrap()
+                    .role
+                    .send_replace(Role::Retired);
+            }
+        }
+        sockets.push_back(VerifiedConnection { number, role });
+    }
+
     pub(crate) fn claim_remote(
         &self,
         controller: [u8; 32],
         number: u64,
         explicit_start: bool,
-        close: &mut Option<oneshot::Sender<()>>,
     ) -> bool {
         let mut remotes = self.remotes.lock().unwrap();
-        if let Some(active) = remotes.get_mut(&controller) {
-            if active.number == number {
-                active.open = true;
-                return true;
-            }
-            // Rapport can promote a socket it opened before the current one.
-            // A verified start is authoritative. Late input alone must never
-            // displace a newer, live session.
-            if !explicit_start && active.open && active.number > number {
-                return false;
-            }
-        }
-        let Some(close) = close.take() else {
+        let Some(sockets) = remotes.get_mut(&controller) else {
             return false;
         };
-        if let Some(previous) = remotes.insert(
-            controller,
-            ActiveConnection {
-                number,
-                open: true,
-                close,
-            },
-        ) {
+        let Some(index) = sockets.iter().position(|s| s.number == number) else {
+            return false;
+        };
+        if *sockets[index].role.borrow() == Role::Active {
+            return true;
+        }
+        if let Some(active) = sockets.iter().find(|s| *s.role.borrow() == Role::Active) {
+            // A delayed button or touch must never steal a live session.
+            if !explicit_start {
+                return false;
+            }
+            active.role.send_replace(Role::Parked);
             self.diagnostics
                 .replaced_connections
                 .fetch_add(1, Ordering::Relaxed);
-            let _ = previous.close.send(());
         }
+        let current = sockets.remove(index).unwrap();
+        current.role.send_replace(Role::Active);
+        sockets.push_back(current);
         true
     }
 
     pub(crate) fn mark_remote_closed(&self, controller: [u8; 32], number: u64) {
-        let mut remotes = self.remotes.lock().unwrap();
-        if let Some(active) = remotes
-            .get_mut(&controller)
-            .filter(|active| active.number == number)
+        let remotes = self.remotes.lock().unwrap();
+        if let Some(socket) = remotes
+            .get(&controller)
+            .and_then(|sockets| sockets.iter().find(|s| s.number == number))
         {
-            active.open = false;
+            socket.role.send_replace(Role::Parked);
         }
     }
 
     pub(crate) fn release_remote(&self, controller: [u8; 32], number: u64) {
         let mut remotes = self.remotes.lock().unwrap();
-        if remotes
-            .get(&controller)
-            .is_some_and(|active| active.number == number)
-        {
-            remotes.remove(&controller);
+        if let Some(sockets) = remotes.get_mut(&controller) {
+            sockets.retain(|s| s.number != number);
+            if sockets.is_empty() {
+                remotes.remove(&controller);
+            }
         }
     }
 

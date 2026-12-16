@@ -310,6 +310,22 @@ define_class!(
             self.refresh_nearby();
         }
 
+        #[unsafe(method(myRemoteConnectionReport:))]
+        fn connection_report(&self, _sender: &NSMenuItem) {
+            let state = self.ivars();
+            let report = state.active.borrow().as_ref().map(|active| {
+                let discovery = active.bonjour.as_ref().map_or_else(
+                    || "Bridge".to_string(), |service| format!("{:?}", service.status()));
+                format!("myRemote {} · Bonjour {discovery} · Nearby {}\n{}", crate::VERSION,
+                    if state.nearby_enabled.get() { "on" } else { "off" }, active.state.connection_report())
+            });
+            if let Some(report) = report {
+                self.show_report("Remote Connection Report", &report);
+            } else {
+                self.alert("Receiver unavailable", "Start the receiver to see connection activity.");
+            }
+        }
+
         #[unsafe(method(myRemoteRunNearbyDiagnostic:))]
         fn run_nearby_diagnostic(&self, _sender: &NSMenuItem) {
             let state = self.ivars();
@@ -759,16 +775,7 @@ impl MenuController {
         state.menu.cancelTracking();
         match state.runtime.block_on(capture) {
             Ok(Ok(Some(report))) => {
-                let alert = self.make_alert("Nearby Discovery Diagnostic", &report);
-                alert.addButtonWithTitle(objc2_foundation::ns_string!("Copy Summary"));
-                alert.addButtonWithTitle(objc2_foundation::ns_string!("Close"));
-                if alert.runModal() == NSAlertFirstButtonReturn {
-                    let text = NSString::from_str(&report);
-                    let pasteboard = NSPasteboard::generalPasteboard();
-                    pasteboard.clearContents();
-                    pasteboard
-                        .writeObjects(&NSArray::from_slice(&[ProtocolObject::from_ref(&*text)]));
-                }
+                self.show_report("Nearby Discovery Diagnostic", &report);
             }
             Ok(Ok(None)) => {}
             Ok(Err(error)) => {
@@ -781,6 +788,18 @@ impl MenuController {
                     "The diagnostic was interrupted.",
                 );
             }
+        }
+    }
+
+    fn show_report(&self, title: &str, report: &str) {
+        let alert = self.make_alert(title, report);
+        alert.addButtonWithTitle(objc2_foundation::ns_string!("Copy Summary"));
+        alert.addButtonWithTitle(objc2_foundation::ns_string!("Close"));
+        if alert.runModal() == NSAlertFirstButtonReturn {
+            let text = NSString::from_str(report);
+            let pasteboard = NSPasteboard::generalPasteboard();
+            pasteboard.clearContents();
+            pasteboard.writeObjects(&NSArray::from_slice(&[ProtocolObject::from_ref(&*text)]));
         }
     }
 
@@ -868,6 +887,12 @@ impl MenuController {
             NEARBY_DIAGNOSTIC,
         );
         self.add_item(&beta, "Nearby iPhone unavailable", None, NEARBY_STATUS);
+        self.add_item(
+            &beta,
+            "Connection Report…",
+            Some(sel!(myRemoteConnectionReport:)),
+            0,
+        );
 
         let item = NSMenuItem::new(self.mtm());
         item.setTitle(title);

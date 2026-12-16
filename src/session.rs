@@ -9,7 +9,7 @@ use ed25519_dalek::{Signature, Signer, VerifyingKey};
 use rand::rngs::OsRng;
 use sha2::{Digest, Sha256};
 use tokio::io::{AsyncWrite, AsyncWriteExt};
-use tokio::sync::{mpsc, oneshot};
+use tokio::sync::{mpsc, watch};
 use tokio::task::JoinSet;
 use tokio::time::Instant;
 use tracing::{debug, info};
@@ -19,7 +19,7 @@ use crate::crypto::{hkdf_expand, CompanionCipher};
 use crate::delegate::{RemoteInput, TrackpadMode};
 use crate::error::{Error, Result};
 use crate::opack::{self, Value};
-use crate::pairing::PairingState;
+use crate::pairing::{PairingState, Role};
 use crate::remote_keyboard::{KeyboardField, KeyboardInput, KeyboardSession};
 use crate::remote_media;
 use crate::srp::SrpServer;
@@ -242,11 +242,12 @@ pub(crate) struct CompanionSession {
     accepted_at: Instant,
     verified_at: Option<Instant>,
     controller: Option<[u8; 32]>,
-    close_signal: Option<oneshot::Sender<()>>,
+    role: watch::Sender<Role>,
     remote: RemoteState,
     background_probe: bool,
     current_identifier: Option<String>,
     remote_session_id: u32,
+    client_session_id: Option<u32>,
     keyboard_subscribed: bool,
     keyboard_probes: JoinSet<Option<u64>>,
     keyboard: Option<KeyboardSession>,
@@ -274,13 +275,14 @@ impl CompanionSession {
         device_name: Arc<str>,
         mode: TrackpadMode,
         advertised_port: Option<u16>,
-    ) -> (Self, oneshot::Receiver<()>) {
+    ) -> (Self, watch::Receiver<Role>) {
         let connection_number = pairing
             .diagnostics
             .connections
             .fetch_add(1, Ordering::Relaxed)
             + 1;
-        let (close_signal, replaced) = oneshot::channel();
+        pairing.milestone(connection_number, "Socket opened");
+        let (role, changes) = watch::channel(Role::Ready);
         let session = Self {
             writer: Box::new(writer),
             input,
@@ -296,11 +298,12 @@ impl CompanionSession {
             accepted_at: Instant::now(),
             verified_at: None,
             controller: None,
-            close_signal: Some(close_signal),
+            role,
             remote: RemoteState::Waiting,
             background_probe: false,
             current_identifier: None,
             remote_session_id: 0,
+            client_session_id: None,
             keyboard_subscribed: false,
             keyboard_probes: JoinSet::new(),
             keyboard: None,
@@ -319,7 +322,7 @@ impl CompanionSession {
             volume: 0.5,
             muted: false,
         };
-        (session, replaced)
+        (session, changes)
     }
 
     pub(crate) fn is_verified(&self) -> bool {
@@ -334,17 +337,14 @@ impl CompanionSession {
     }
 
     pub(crate) fn idle_limit(&self) -> Option<Duration> {
-        match self.remote {
-            RemoteState::Connected | RemoteState::ReceivingInput => Some(Duration::from_secs(3600)),
-            // A paired phone may reopen Remote on the same authenticated connection.
-            RemoteState::Closed => Some(Duration::from_secs(3600)),
-            // Rapport can preflight system info well before the user opens Remote.
-            RemoteState::Waiting if self.background_probe || self.watches_keyboard_focus() => {
-                Some(Duration::from_secs(3600))
-            }
-            RemoteState::Waiting if self.is_verified() => Some(Duration::from_secs(60)),
-            RemoteState::Waiting if self.setup.is_none() => Some(Duration::from_secs(15)),
-            RemoteState::Waiting => None,
+        // The transaction ID is chosen by the phone and can change on
+        // resume. All authenticated sockets have the same bounded lifetime.
+        if self.is_verified() {
+            Some(Duration::from_secs(3600))
+        } else if self.setup.is_none() {
+            Some(Duration::from_secs(15))
+        } else {
+            None
         }
     }
 
@@ -359,7 +359,11 @@ impl CompanionSession {
                 diagnostics.protocol_errors.fetch_add(1, Ordering::Relaxed);
             }
         }
-        if !self.is_verified() || self.background_probe && self.remote == RemoteState::Waiting {
+        if !self.is_verified()
+            || self.background_probe && self.remote == RemoteState::Waiting
+            || *self.role.borrow() == Role::Parked
+            || self.remote == RemoteState::Closed
+        {
             return;
         }
         let status = match error {
@@ -371,6 +375,7 @@ impl CompanionSession {
             Error::Io(_) => "iPhone disconnected before opening Remote",
             _ => "iPhone session ended on a protocol error",
         };
+        self.pairing.milestone(self.connection_number, status);
         self.pairing.set_connection_status(status);
     }
 
@@ -473,6 +478,8 @@ impl CompanionSession {
                             .diagnostics
                             .protocol_errors
                             .fetch_add(1, Ordering::Relaxed);
+                        self.pairing
+                            .milestone(self.connection_number, "Unrecognized message");
                         debug!("Skipping undecodable encrypted Companion message: {error}")
                     }
                 }
@@ -726,7 +733,9 @@ impl CompanionSession {
             &hkdf_expand("", "ClientEncrypt-main", &pending.shared),
             12,
         )?);
-        self.controller = Some(session_id.into());
+        let controller = session_id.into();
+        self.register_controller(controller);
+        self.pairing.milestone(self.connection_number, "Verified");
         self.verified_at = Some(Instant::now());
         *self.pairing.diagnostics.last_verify_ms.lock().unwrap() =
             Some(self.accepted_at.elapsed().as_millis());
@@ -737,6 +746,33 @@ impl CompanionSession {
         self.pairing
             .set_connection_status("iPhone verified · waiting for Remote session");
         Ok(())
+    }
+
+    fn register_controller(&mut self, controller: [u8; 32]) {
+        self.controller = Some(controller);
+        self.pairing
+            .register_verified(controller, self.connection_number, self.role.clone());
+    }
+
+    fn is_other_session(&self, content: &Value) -> bool {
+        if content
+            .get("_srvT")
+            .and_then(Value::as_str)
+            .is_some_and(|name| name != REMOTE_SERVICE)
+        {
+            return true;
+        }
+        // Rapport combines the receiver and controller's 32-bit session IDs.
+        // Ignore a late stop from an older UI on the same encrypted socket.
+        match (
+            self.client_session_id,
+            content.get("_sid").and_then(Value::as_int),
+        ) {
+            (Some(client), Some(id)) if id >> 32 == u64::from(self.remote_session_id) => {
+                id as u32 != client
+            }
+            _ => false,
+        }
     }
 
     async fn handle_control(&mut self, data: &Value) -> Result<()> {
@@ -753,13 +789,37 @@ impl CompanionSession {
         let xid = data.get("_x").and_then(Value::as_int);
         let content = data.get("_c").unwrap_or(&Value::Null);
 
+        let role = *self.role.borrow();
+        if role == Role::Retired {
+            return Ok(());
+        }
+        if role == Role::Parked {
+            if self.remote_started() {
+                self.park();
+            }
+            if matches!(
+                self.current_identifier.as_deref(),
+                Some("_tiC" | "_mcc" | "MediaControlCommand" | "ToggleCaptions")
+            ) {
+                if !is_event {
+                    self.send_response(xid, None, 0).await?;
+                }
+                return Ok(());
+            }
+        }
         match self.current_identifier.as_deref() {
             Some("_sessionStart") => {
                 if content
                     .get("_srvT")
                     .is_none_or(|service| service.as_str() == Some(REMOTE_SERVICE))
                 {
-                    self.claim_remote(true)?;
+                    if !self.claim_remote(true) {
+                        return Ok(());
+                    }
+                    self.client_session_id = content
+                        .get("_sid")
+                        .and_then(Value::as_int)
+                        .and_then(|id| u32::try_from(id).ok());
                     self.start_remote();
                 }
                 self.send_response(
@@ -773,7 +833,9 @@ impl CompanionSession {
                 .await?;
             }
             Some("TVRCSessionStart") => {
-                self.claim_remote(true)?;
+                if !self.claim_remote(true) {
+                    return Ok(());
+                }
                 self.start_remote();
                 let version = content
                     .get("ProtocolVersionKey")
@@ -794,6 +856,14 @@ impl CompanionSession {
                 }
             }
             Some("_sessionStop" | "TVRCSessionStop" | "_touchStop" | "HIDTouchStop") => {
+                if self.current_identifier.as_deref() == Some("_sessionStop")
+                    && self.is_other_session(content)
+                {
+                    if !is_event {
+                        self.send_response(xid, None, 0).await?;
+                    }
+                    return Ok(());
+                }
                 self.clear_touch();
                 if matches!(
                     self.current_identifier.as_deref(),
@@ -804,22 +874,15 @@ impl CompanionSession {
                     if self.current_identifier.as_deref() == Some("_sessionStop") {
                         self.keyboard_subscribed = false;
                     }
-                    self.keyboard_probes = JoinSet::new();
-                    self.playback = None;
-                    self.seek_hold = None;
-                    self.media_commands = None;
-                    self.keyboard_edit_scope = None;
-                    if self.keyboard.is_some() {
-                        self.update_keyboard(None);
+                    let had_focus = self.keyboard.is_some();
+                    self.park();
+                    if had_focus {
                         self.send_event("_tiStopped", None, None).await?;
                     }
-                    self.stop_remote();
                     if let Some(controller) = self.controller {
                         self.pairing
                             .mark_remote_closed(controller, self.connection_number);
                     }
-                    self.last_click = None;
-                    self.suppress_select_until = None;
                     self.pairing.set_connection_status("iPhone remote closed");
                 }
                 self.send_response(xid, None, 0).await?;
@@ -849,16 +912,20 @@ impl CompanionSession {
                 .await?;
             }
             Some("_hidC" | "HIDCommand") => {
-                self.claim_remote(false)?;
+                let accepted = self.claim_remote(false);
                 if !is_event {
                     self.send_response(xid, None, 0).await?;
                 }
-                self.handle_hid_command(content, xid).await?;
+                if accepted {
+                    self.handle_hid_command(content, xid).await?;
+                }
             }
             Some("_hidT" | "HIDTouch") => {
-                self.claim_remote(false)?;
+                let accepted = self.claim_remote(false);
                 let modern = self.current_identifier.as_deref() == Some("HIDTouch");
-                self.handle_touch(content, modern);
+                if accepted {
+                    self.handle_touch(content, modern);
+                }
                 if !is_event {
                     self.send_response(xid, None, 0).await?;
                 }
@@ -890,6 +957,8 @@ impl CompanionSession {
                 self.background_probe = self.remote == RemoteState::Waiting
                     && xid.is_some_and(|xid| xid & 0x8000_0000 != 0);
                 self.send_response(xid, Some(self.system_info()), 0).await?;
+                self.pairing
+                    .milestone(self.connection_number, "Device info sent");
                 self.send_event("SystemStatus", None, Some(awake())).await?;
                 self.send_event("TVSystemStatus", None, Some(awake()))
                     .await?;
@@ -1509,28 +1578,38 @@ impl CompanionSession {
     fn record_input(&mut self) {
         self.start_remote();
         if self.remote == RemoteState::Connected {
+            self.pairing
+                .milestone(self.connection_number, "First input");
             self.pairing.remote_received_input();
             self.remote = RemoteState::ReceivingInput;
         }
     }
 
-    fn claim_remote(&mut self, explicit_start: bool) -> Result<()> {
-        if self.close_signal.is_some() || self.remote == RemoteState::Closed {
-            let controller = self.controller.expect("encrypted connection was verified");
-            if !self.pairing.claim_remote(
-                controller,
-                self.connection_number,
-                explicit_start,
-                &mut self.close_signal,
-            ) {
-                return Err(std::io::Error::new(
-                    std::io::ErrorKind::ConnectionAborted,
-                    "a newer Remote session is active",
-                )
-                .into());
-            }
+    fn claim_remote(&self, explicit_start: bool) -> bool {
+        if *self.role.borrow() == Role::Active {
+            return true;
         }
-        Ok(())
+        self.pairing.claim_remote(
+            self.controller.expect("encrypted connection was verified"),
+            self.connection_number,
+            explicit_start,
+        )
+    }
+
+    // Keep the cipher and its nonces intact. A parked socket cannot keep
+    // dragging, seek in the background or retain a live keyboard field.
+    pub(crate) fn park(&mut self) {
+        self.clear_touch();
+        self.keyboard_probes = JoinSet::new();
+        self.playback = None;
+        self.seek_hold = None;
+        self.media_commands = None;
+        self.keyboard_edit_scope = None;
+        self.update_keyboard(None);
+        self.stop_remote();
+        self.remote = RemoteState::Closed;
+        self.last_click = None;
+        self.suppress_select_until = None;
     }
 
     fn start_remote(&mut self) {
@@ -1544,6 +1623,8 @@ impl CompanionSession {
                     .warm_reopens
                     .fetch_add(1, Ordering::Relaxed);
             }
+            self.pairing
+                .milestone(self.connection_number, "Remote started");
             self.pairing.remote_started();
             self.remote = RemoteState::Connected;
         }
@@ -1553,6 +1634,8 @@ impl CompanionSession {
         if self.remote_started() {
             self.pairing
                 .remote_stopped(self.remote == RemoteState::ReceivingInput);
+            self.pairing
+                .milestone(self.connection_number, "Remote stopped");
             self.remote = RemoteState::Closed;
         }
     }
@@ -1857,12 +1940,12 @@ impl Drop for CompanionSession {
     fn drop(&mut self) {
         self.clear_touch();
         self.stop_remote();
+        self.pairing
+            .milestone(self.connection_number, "Socket closed");
         self.update_keyboard(None);
-        if self.close_signal.is_none() {
-            if let Some(controller) = self.controller {
-                self.pairing
-                    .release_remote(controller, self.connection_number);
-            }
+        if let Some(controller) = self.controller {
+            self.pairing
+                .release_remote(controller, self.connection_number);
         }
     }
 }
@@ -1966,11 +2049,68 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn verified_preflights_survive_one_minute_and_late_stops_do_not_close_a_new_ui() {
+        let directory = tempfile::tempdir().unwrap();
+        let pairing = Arc::new(PairingState::open(directory.path()).unwrap());
+        let (_resume, paused) = blocking::channel();
+        let (mut session, _changes) = CompanionSession::new(
+            tokio::io::sink(),
+            Arc::new(SlowFocus(Mutex::new(paused))),
+            pairing.clone(),
+            "private computer name".into(),
+            TrackpadMode::Mouse,
+            None,
+        );
+        assert_eq!(session.idle_limit(), Some(Duration::from_secs(15)));
+        session.register_controller([1; 32]);
+        session.remote_session_id = 45;
+        session.cipher = Some(CompanionCipher::new(&[0; 32], &[0; 32], 12).unwrap());
+        let request = |name: &str, xid, sid| {
+            Value::dict(vec![
+                Value::kv("_t", Value::Int(2)),
+                Value::kv("_i", Value::str(name)),
+                Value::kv("_x", Value::Int(xid)),
+                Value::kv("_c", Value::dict(vec![Value::kv("_sid", Value::Int(sid))])),
+            ])
+        };
+        for xid in [0x8000_0001, 2] {
+            session
+                .handle_control(&request("_systemInfo", xid, 0))
+                .await
+                .unwrap();
+            assert!(session.idle_limit().unwrap() > Duration::from_secs(60));
+        }
+        for sid in [11, 12] {
+            session
+                .handle_control(&request("_sessionStart", 3, sid))
+                .await
+                .unwrap();
+        }
+        session
+            .handle_control(&request("_sessionStop", 4, (45 << 32) | 11))
+            .await
+            .unwrap();
+        assert!(session.remote_started());
+        session
+            .handle_control(&request("_sessionStop", 5, (45 << 32) | 12))
+            .await
+            .unwrap();
+        assert!(!session.remote_started());
+        for _ in 0..13 {
+            pairing.milestone(1, "Verified");
+        }
+        let report = pairing.connection_report();
+        assert_eq!(report.lines().count(), 13);
+        assert!(!report.contains("private computer name"));
+        assert!(!report.contains("Socket opened"));
+    }
+
+    #[tokio::test]
     async fn a_slow_keyboard_probe_can_publish_focus_after_the_start_reply() {
         let (resume, paused) = blocking::channel();
         let directory = tempfile::tempdir().unwrap();
         let pairing = Arc::new(PairingState::open(directory.path()).unwrap());
-        let (mut session, _replaced) = CompanionSession::new(
+        let (mut session, _changes) = CompanionSession::new(
             tokio::io::sink(),
             Arc::new(SlowFocus(Mutex::new(paused))),
             pairing,
@@ -1978,7 +2118,7 @@ mod tests {
             TrackpadMode::Mouse,
             None,
         );
-        session.controller = Some([1; 32]);
+        session.register_controller([1; 32]);
         session.cipher = Some(CompanionCipher::new(&[0; 32], &[0; 32], 12).unwrap());
 
         timeout(
@@ -2020,7 +2160,7 @@ mod tests {
         });
         let directory = tempfile::tempdir().unwrap();
         let pairing = Arc::new(PairingState::open(directory.path()).unwrap());
-        let (mut session, _replaced) = CompanionSession::new(
+        let (mut session, _changes) = CompanionSession::new(
             writer,
             input,
             pairing,
@@ -2028,7 +2168,7 @@ mod tests {
             TrackpadMode::Mouse,
             None,
         );
-        session.controller = Some([1; 32]);
+        session.register_controller([1; 32]);
         session.playback = Some(PlaybackState {
             source: VideoSource::Jellyfin,
             playing: Some(true),
