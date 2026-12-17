@@ -15,6 +15,7 @@ from threading import Thread
 from pyatv import exceptions
 from pyatv.protocols.mrp import messages, protobuf
 from pyatv.settings import InfoSettings
+from pyatv.support import opack
 from pyatv.support.variant import write_variant
 from pyatv.auth.hap_srp import SRPAuthHandler
 from pyatv.conf import ManualService
@@ -189,6 +190,39 @@ async def pair(port, pin, *, allowed):
 
 async def command(client, name, values, frame=FrameType.E_OPACK):
     return await client.exchange_opack(frame, {"_i": name, "_t": 2, "_c": values}, timeout=2.0)
+
+
+def apple_integer(value):
+    # pyatv exposes unsigned bits and the original field width. Apple
+    # sign-extends the field, so an unsigned equality check can miss stalls.
+    width = getattr(value, "size", None)
+    if not width:
+        return int(value)
+    return int.from_bytes(value.to_bytes(width, "little"), "little", signed=True)
+
+
+async def check_return_handshake(port, credentials):
+    # A fresh connection after a working Remote closes. Only start the next
+    # session if device info matches the request as decoded by Apple.
+    for encoded in ("330310008000000000", "3203100080", "32a0bf0000", "310080", "318000"):
+        client = protocol(port, credentials)
+        try:
+            await client.start()
+            xid, _ = opack.unpack(bytes.fromhex(encoded))
+            client._xid = xid
+            reply = await command(client, "_systemInfo", {"_clFl": 128})
+            assert apple_integer(reply["_x"]) == apple_integer(xid)
+            assert apple_integer(reply["_c"]["_lP"]) == port
+            client._xid = xid
+            started = await command(
+                client, "_sessionStart", {"_srvT": "com.apple.tvremoteservices", "_sid": 456}
+            )
+            assert apple_integer(started["_x"]) == apple_integer(xid)
+            assert 0 < apple_integer(started["_c"]["_sid"]) <= 0xFFFFFFFF
+            await command(client, "TVRCSessionStart", {"ProtocolVersionKey": "1.2"})
+            await command(client, "TVRCSessionStop", {})
+        finally:
+            client.stop()
 
 
 async def start_remote(client, name="myRemote smoke test"):
@@ -953,6 +987,7 @@ async def exercise(binary, state):
             await asyncio.wait_for(discovery_probes(expect.ports, identity), 2)
         finally:
             client.stop()
+        await check_return_handshake(port, credentials)
 
     with receiver(binary, state, "--pair") as (port, expect):
         pin = int(expect(r"Pairing code (\d{4})")[1])
@@ -1058,6 +1093,7 @@ async def exercise_nearby(binary, state):
             expect(r"^Received button up$")
         finally:
             client.stop()
+        await check_return_handshake(port, credentials)
         await exercise_overlapping_start(port, credentials, expect)
         await exercise_background_return(port, credentials, expect)
         await exercise_prewarmed_connection(port, credentials, expect)

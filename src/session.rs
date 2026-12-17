@@ -414,7 +414,7 @@ impl CompanionSession {
 
     async fn send_response(
         &mut self,
-        xid: Option<u64>,
+        xid: Option<&Value>,
         content: Option<Value>,
         result_type: u64,
     ) -> Result<()> {
@@ -429,7 +429,7 @@ impl CompanionSession {
             response.push(Value::kv("_rT", Value::Int(result_type)));
         }
         if let Some(xid) = xid {
-            response.push(Value::kv("_x", Value::Int(xid)));
+            response.push(Value::kv("_x", xid.clone()));
         }
         self.send_encrypted_opack(&Value::Dict(response)).await
     }
@@ -437,7 +437,7 @@ impl CompanionSession {
     async fn send_event(
         &mut self,
         identifier: &str,
-        xid: Option<u64>,
+        xid: Option<&Value>,
         content: Option<Value>,
     ) -> Result<()> {
         let mut event = vec![
@@ -445,12 +445,12 @@ impl CompanionSession {
             Value::kv("_t", Value::Int(1)),
             Value::kv("_c", content.unwrap_or(Value::dict(vec![]))),
         ];
-        let xid = xid.unwrap_or_else(|| {
+        let xid = xid.cloned().unwrap_or_else(|| {
             let id = self.next_event_id;
             self.next_event_id = self.next_event_id.wrapping_add(1) | 0x8000_0000;
-            u64::from(id)
+            Value::Int(u64::from(id))
         });
-        event.push(Value::kv("_x", Value::Int(xid)));
+        event.push(Value::kv("_x", xid));
         self.send_encrypted_opack(&Value::Dict(event)).await
     }
 
@@ -786,7 +786,7 @@ impl CompanionSession {
             .and_then(Value::as_str)
             .or_else(|| data.get("model").and_then(Value::as_str))
             .map(str::to_owned);
-        let xid = data.get("_x").and_then(Value::as_int);
+        let xid = data.get("_x").filter(|id| id.as_int().is_some());
         let content = data.get("_c").unwrap_or(&Value::Null);
 
         let role = *self.role.borrow();
@@ -955,7 +955,9 @@ impl CompanionSession {
             Some("_systemInfo" | "SystemInfo") => {
                 // Rapport uses the high XID bit for background system-info probes.
                 self.background_probe = self.remote == RemoteState::Waiting
-                    && xid.is_some_and(|xid| xid & 0x8000_0000 != 0);
+                    && xid
+                        .and_then(Value::as_int)
+                        .is_some_and(|xid| xid & 0x8000_0000 != 0);
                 self.send_response(xid, Some(self.system_info()), 0).await?;
                 self.pairing
                     .milestone(self.connection_number, "Device info sent");
@@ -1334,7 +1336,7 @@ impl CompanionSession {
         Value::dict(fields)
     }
 
-    async fn handle_hid_command(&mut self, content: &Value, xid: Option<u64>) -> Result<()> {
+    async fn handle_hid_command(&mut self, content: &Value, xid: Option<&Value>) -> Result<()> {
         let (command_key, state_key) = if self.current_identifier.as_deref() == Some("HIDCommand") {
             ("HIDCommand", "HIDButtonState")
         } else {
@@ -1420,7 +1422,7 @@ impl CompanionSession {
         Ok(())
     }
 
-    async fn send_media_state(&mut self, xid: Option<u64>) -> Result<()> {
+    async fn send_media_state(&mut self, xid: Option<&Value>) -> Result<()> {
         let mut status = self.media_flags();
         if let Value::Dict(entries) = &mut status {
             entries.push(Value::kv("Muted", Value::Bool(self.muted)));
@@ -1437,7 +1439,7 @@ impl CompanionSession {
         )])
     }
 
-    async fn send_legacy_media_flags(&mut self, xid: Option<u64>) -> Result<()> {
+    async fn send_legacy_media_flags(&mut self, xid: Option<&Value>) -> Result<()> {
         self.send_event(
             "_iMC",
             xid,
@@ -1460,7 +1462,7 @@ impl CompanionSession {
 
     async fn handle_media_control(
         &mut self,
-        xid: Option<u64>,
+        xid: Option<&Value>,
         content: &Value,
         is_event: bool,
     ) -> Result<()> {

@@ -1,13 +1,8 @@
-//! OPACK binary serialization, ported byte-for-byte from `fake_atv.py`
-//! (`opack_pack`/`_opack_pack` and `opack_unpack`/`_opack_unpack`).
+//! OPACK binary serialization for Companion Link.
 //!
-//! Notes on fidelity:
-//! * Integers are unsigned (the Python reference never encodes negatives).
-//! * `Float` unpacked from a 0x35 marker becomes a `Double`, like Python's
-//!   single `float` type; packing a `Double` always emits 0x36.
-//! * The object-reference table on unpack uses strict, type-aware equality
-//!   (Python's `in` would consider `1 == 1.0`; real Companion traffic never
-//!   relies on that quirk).
+//! Apple decodes sized integers as signed. Leave room for the sign bit
+//! when sending positive values such as listen ports and session IDs.
+//! Keep the raw bits of received identifiers for unsigned clients too.
 
 use std::fmt;
 
@@ -21,11 +16,19 @@ pub enum Value {
     /// Python reference does.
     Time(u64),
     Int(u64),
+    /// Echo the original representation of ambiguous incoming integers.
+    WireInt(WireInt),
     Double(f64),
     Str(String),
     Bytes(Vec<u8>),
     Array(Vec<Value>),
     Dict(Vec<(Value, Value)>),
+}
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct WireInt {
+    marker: u8,
+    bits: u64,
 }
 
 impl Value {
@@ -47,6 +50,7 @@ impl Value {
     pub fn as_int(&self) -> Option<u64> {
         match self {
             Value::Int(i) => Some(*i),
+            Value::WireInt(i) => Some(i.bits),
             _ => None,
         }
     }
@@ -55,6 +59,7 @@ impl Value {
         match self {
             Value::Double(f) => Some(*f),
             Value::Int(i) => Some(*i as f64),
+            Value::WireInt(i) => Some(i.bits as f64),
             _ => None,
         }
     }
@@ -98,6 +103,7 @@ impl fmt::Display for Value {
             Value::Uuid(u) => write!(f, "uuid:{}", hexish(u)),
             Value::Time(t) => write!(f, "time:{t}"),
             Value::Int(i) => write!(f, "{i}"),
+            Value::WireInt(i) => write!(f, "{}", i.bits),
             Value::Double(d) => write!(f, "{d}"),
             Value::Str(s) => write!(f, "{s:?}"),
             Value::Bytes(b) => write!(f, "<bytes:{}>", b.len()),
@@ -140,7 +146,7 @@ impl fmt::Display for OpackError {
 
 impl std::error::Error for OpackError {}
 
-/// Pack a value with OPACK, byte-identical to `fake_atv.opack_pack`.
+/// Pack a value with OPACK.
 pub fn pack(data: &Value) -> Vec<u8> {
     let mut objects: Vec<Vec<u8>> = Vec::new();
     pack_inner(data, &mut objects)
@@ -162,16 +168,24 @@ fn pack_inner(data: &Value, objects: &mut Vec<Vec<u8>>) -> Vec<u8> {
             out.extend_from_slice(&t.to_le_bytes());
             out
         }
+        Value::WireInt(i) => {
+            let mut out = vec![i.marker];
+            if i.marker != 0x07 {
+                let size = 1 << (i.marker - 0x30);
+                out.extend_from_slice(&i.bits.to_le_bytes()[..size]);
+            }
+            out
+        }
         Value::Int(i) => {
             if *i < 0x28 {
                 vec![(*i as u8) + 8]
-            } else if *i <= 0xFF {
+            } else if *i <= i8::MAX as u64 {
                 vec![0x30, *i as u8]
-            } else if *i <= 0xFFFF {
+            } else if *i <= i16::MAX as u64 {
                 let mut out = vec![0x31];
                 out.extend_from_slice(&(*i as u16).to_le_bytes());
                 out
-            } else if *i <= 0xFFFF_FFFF {
+            } else if *i <= i32::MAX as u64 {
                 let mut out = vec![0x32];
                 out.extend_from_slice(&(*i as u32).to_le_bytes());
                 out
@@ -247,7 +261,8 @@ fn pack_inner(data: &Value, objects: &mut Vec<Vec<u8>>) -> Vec<u8> {
     };
 
     // Reuse via the object-reference table when possible.
-    if packed.len() > 1 {
+    // Containers have no reference slot. Their scalar children do.
+    if packed.len() > 1 && !matches!(data, Value::Array(_) | Value::Dict(_)) {
         if let Some(index) = objects.iter().position(|o| *o == packed) {
             if index < 0x21 {
                 return vec![0xA0 + index as u8];
@@ -264,8 +279,7 @@ fn pack_inner(data: &Value, objects: &mut Vec<Vec<u8>>) -> Vec<u8> {
     packed
 }
 
-/// Unpack OPACK data, returning the value and the remaining bytes,
-/// byte-identical to `fake_atv.opack_unpack`.
+/// Unpack OPACK data, returning the value and the remaining bytes.
 pub fn unpack(data: &[u8]) -> Result<(Value, &[u8]), OpackError> {
     let mut objects: Vec<Value> = Vec::new();
     let mut remaining_budget = 256 * 1024;
@@ -317,6 +331,16 @@ fn unpack_inner<'a>(
             let t = u64::from_le_bytes(data[1..9].try_into().unwrap());
             (Value::Time(t), &data[9..])
         }
+        0x07 => {
+            add_ref = false;
+            (
+                Value::WireInt(WireInt {
+                    marker,
+                    bits: u64::MAX,
+                }),
+                &data[1..],
+            )
+        }
         0x08..=0x2F => {
             add_ref = false;
             (Value::Int((marker - 8) as u64), &data[1..])
@@ -349,7 +373,14 @@ fn unpack_inner<'a>(
             for (i, b) in data[1..1 + size].iter().enumerate() {
                 v |= (*b as u64) << (8 * i);
             }
-            (Value::Int(v), &data[1 + size..])
+            // A high bit in a short field may mean a negative Apple
+            // transaction ID or an unsigned ID from another implementation.
+            let value = if size < 8 && data[size] & 0x80 != 0 {
+                Value::WireInt(WireInt { marker, bits: v })
+            } else {
+                Value::Int(v)
+            };
+            (value, &data[1 + size..])
         }
         0x40..=0x60 => {
             let size = (marker - 0x40) as usize;
@@ -494,7 +525,9 @@ fn unpack_inner<'a>(
         m => return Err(err(&format!("unknown OPACK marker {m:#x}"))),
     };
 
-    if add_ref && !objects.contains(&value) {
+    // Each literal occupies a slot, even when another literal has the
+    // same value. Empty inline strings and data don't occupy slots.
+    if add_ref && !matches!(marker, 0x40 | 0x70) {
         spend(budget, std::mem::size_of::<Value>() + allocated(&value))?;
         objects.push(value.clone());
     }
