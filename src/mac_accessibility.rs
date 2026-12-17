@@ -80,10 +80,21 @@ impl Permission {
         }
     }
 
+    pub fn relaunch_marker(self) -> String {
+        format!("{VERSION}:{}", self.label())
+    }
+
     pub fn previous_relaunch() -> Self {
-        match env::var(RELAUNCHED_ENV).as_deref() {
-            Ok("accessibility" | "1") => Self::Accessibility,
-            Ok("granted") => Self::PostEvents,
+        Self::from_relaunch_marker(&env::var(RELAUNCHED_ENV).unwrap_or_default())
+    }
+
+    fn from_relaunch_marker(marker: &str) -> Self {
+        // An updater can inherit the previous app's environment. Its grant
+        // covered a different signed binary and must not suppress this one's
+        // first restart. Older releases wrote unversioned markers.
+        match marker.split_once(':') {
+            Some((VERSION, "accessibility")) => Self::Accessibility,
+            Some((VERSION, "granted")) => Self::PostEvents,
             _ => Self::Missing,
         }
     }
@@ -374,6 +385,37 @@ mod tests {
         assert_eq!(reopened.observe(Missing), None);
         assert_eq!(reopened.observe(Accessibility), None);
         assert_eq!(reopened.observe(PostEvents), Some(PostEvents));
+    }
+
+    #[test]
+    fn an_update_cannot_inherit_the_previous_apps_restart_guard() {
+        use Permission::*;
+
+        for marker in ["granted", "accessibility", "1", "0.0.0:granted", ""] {
+            let mut updated = ApprovalProgress {
+                last: Missing,
+                relaunched: Permission::from_relaunch_marker(marker),
+            };
+            assert_eq!(updated.observe(Missing), None);
+            assert_eq!(updated.observe(PostEvents), Some(PostEvents));
+            assert_eq!(updated.observe(PostEvents), None);
+        }
+    }
+
+    #[test]
+    fn a_permission_restart_still_guards_against_relaunch_loops() {
+        use Permission::*;
+
+        for grant in [Accessibility, PostEvents] {
+            let mut restarted = ApprovalProgress {
+                last: Missing,
+                relaunched: Permission::from_relaunch_marker(&grant.relaunch_marker()),
+            };
+            assert_eq!(restarted.relaunched, grant);
+            assert_eq!(restarted.observe(Missing), None);
+            assert_eq!(restarted.observe(grant), None);
+            assert_eq!(restarted.observe(grant), None);
+        }
     }
 
     #[test]

@@ -29,7 +29,7 @@ On Mac, the installed app sets up **Open at Login** the first time you open it. 
 
 If your iPhone cannot see myRemote, check the status at the top of the Mac menu. Use **Local Network Settings…** if macOS blocked discovery and **Retry Discovery** to retry a failed registration. Connect the iPhone and the computer to the same LAN when using local discovery. When the Mac goes to sleep, myRemote closes old Remote connections. Your paired iPhone can reconnect as soon as the Mac is awake and back on the network.
 
-If your iPhone connects but the controls do nothing, press Back on the iPhone and check the myRemote menu. **iPhone input received** confirms that the button reached myRemote. **iPhone verified · waiting for Remote session** means the phone proved its identity and has yet to open the controls. If **Allow Accessibility…** appears, open it and grant this copy of myRemote access.
+If your iPhone connects but the controls do nothing, press Back on the iPhone and check the myRemote menu. **iPhone input received** confirms that the button reached myRemote. **iPhone verified · waiting for Remote session** means the phone proved its identity and has yet to open the controls. If **Allow Accessibility…** appears, open it and grant this copy of myRemote access. On Mac, **Beta → Connection Report…** shows whether the running app can send mouse events. If it says to restart after approval, quit and reopen myRemote on the Mac. Your iPhone stays paired.
 
 ### Updates
 

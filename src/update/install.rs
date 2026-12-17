@@ -323,7 +323,7 @@ pub fn prepare_accessibility_relaunch(permission: Permission) -> Result<()> {
     let helper = Command::new(env::current_exe()?)
         .arg(ACCESSIBILITY_RELAUNCH_ARG)
         .args(env::args_os().skip(1))
-        .env(RELAUNCHED_ENV, permission.label())
+        .env(RELAUNCHED_ENV, permission.relaunch_marker())
         .stdin(Stdio::piped())
         .stdout(Stdio::null())
         .stderr(Stdio::null())
@@ -363,10 +363,12 @@ fn relaunch_mac(
     after_accessibility_grant: Option<Permission>,
 ) -> Result<()> {
     let mut command = Command::new("/usr/bin/open");
-    command.arg("-n");
+    // A normal update must not pass a previous permission restart to the
+    // next app. Only the same-version Accessibility helper sets this marker.
+    command.env_remove(RELAUNCHED_ENV).arg("-n");
     if let Some(permission) = after_accessibility_grant {
         command.args(["-g", "--env"]);
-        command.arg(format!("{RELAUNCHED_ENV}={}", permission.label()));
+        command.arg(format!("{RELAUNCHED_ENV}={}", permission.relaunch_marker()));
     }
     command.arg(target);
     if !arguments.is_empty() {

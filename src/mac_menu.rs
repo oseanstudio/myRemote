@@ -316,7 +316,18 @@ define_class!(
             let report = state.active.borrow().as_ref().map(|active| {
                 let discovery = active.bonjour.as_ref().map_or_else(
                     || "Bridge".to_string(), |service| format!("{:?}", service.status()));
-                format!("myRemote {} · Bonjour {discovery} · Nearby {}\n{}", crate::VERSION,
+                // A fresh permission probe can succeed while this process is
+                // still blocked. Check the same gate used by move_pointer.
+                let pointer = if state.options.dry_run {
+                    "disabled in dry run"
+                } else if input::can_post_input() {
+                    "allowed"
+                } else if self.accessibility_permission() == Permission::PostEvents {
+                    "restart myRemote to apply permission"
+                } else {
+                    "needs Accessibility permission"
+                };
+                format!("myRemote {} · Bonjour {discovery} · Nearby {}\nMouse control · {pointer}\n{}", crate::VERSION,
                     if state.nearby_enabled.get() { "on" } else { "off" }, active.state.connection_report())
             });
             if let Some(report) = report {
