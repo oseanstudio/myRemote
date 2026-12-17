@@ -59,7 +59,7 @@ Sign out and back in, then run the AppImage as your desktop user. If FUSE is una
 | Direction buttons | Arrow keys. Start with `--mode dpad` to also map touch swipes to arrows and taps to Enter. |
 | Back | Escape |
 | TV button | Home key |
-| Guide and channel buttons, when shown | Tab and Page Up/Down |
+| Guide and channel buttons, when shown | Tab and Page Up/Down. Guide opens the active library during Jellyfin Web playback on Mac. |
 | Play/Pause, volume and mute, when shown | Desktop media and volume controls |
 | Keyboard, on macOS | Type in the focused editable field using the Apple TV Remote keyboard. |
 
@@ -68,6 +68,16 @@ On macOS, connect in Control Center and click an editable field, including a pas
 On macOS, Play/Pause and TV control playback and fullscreen in the active browser or supported media player.
 
 While a Jellyfin or YouTube video page is in the foreground, myRemote uses macOS Accessibility to identify the player and advertise the built-in Remote's skip controls. This works with browsers that expose the foreground web page, including Zen. YouTube's shortcuts skip 10 seconds. In Jellyfin, set both **Skip forward length** and **Skip back length** to **10 seconds** in **Settings → Playback**. myRemote also reports subtitle availability when it can read the YouTube player's caption toggle.
+
+### Jellyfin Web controls on Mac
+
+Keep the video tab in front. Apple TV Remote decides which controls appear on each iPhone.
+
+- **Guide** opens the active server’s library in the current browser. myRemote reads the local player address and drops the video parameters. It sends no server address to the phone.
+- **Subtitles** toggles between Off and the first available track in the English Jellyfin Web menu. If the browser hides the selected track, myRemote uses its last selection for this page and initially assumes Off. A manual change in Jellyfin may take another tap. If the controls are hidden, move the pointer over the video.
+- **Next Track** is advertised while the player exposes a **Skip Intro** button. It presses that button only. A late tap cannot advance to another episode.
+
+**Continue Watching experiment** — When the iPhone requests Up Next during playback, myRemote offers the available actions as cards. InSight is a separate Apple feature. Card display depends on iOS. To see whether the phone requested or selected cards, check **Beta → Connection Report…** immediately after opening the panel.
 
 ### Receive AirPlay audio on Mac
 

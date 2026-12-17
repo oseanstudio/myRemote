@@ -16,6 +16,8 @@ pub struct PlaybackState {
     pub playing: Option<bool>,
     pub captions: Option<bool>,
     pub duration_seconds: Option<u32>,
+    pub library_available: bool,
+    pub intro_available: bool,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -24,6 +26,8 @@ pub enum PlaybackAction {
     SkipBackward,
     Play,
     Pause,
+    OpenLibrary,
+    SkipIntro,
     ToggleCaptions,
     SetCaptions(bool),
 }

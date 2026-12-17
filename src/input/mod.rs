@@ -185,11 +185,26 @@ impl RemoteInput for Desktop {
 
     #[cfg(target_os = "macos")]
     fn playback_action(&self, source: VideoSource, action: PlaybackAction) -> bool {
-        let applied = macos_media::playback_action(source, action);
-        if applied {
-            self.playback.lock().unwrap().checked = None;
+        let snapshot = self.playback.lock().unwrap().media;
+        let Some(applied) = macos_media::playback_action(source, action, snapshot) else {
+            return false;
+        };
+        let mut playback = self.playback.lock().unwrap();
+        if let Some(media) = playback
+            .media
+            .as_mut()
+            .filter(|p| p.fingerprint == applied.fingerprint)
+        {
+            match action {
+                PlaybackAction::ToggleCaptions | PlaybackAction::SetCaptions(_) => {
+                    media.state.captions = applied.state.captions
+                }
+                PlaybackAction::SkipIntro => media.state.intro_available = false,
+                _ => {}
+            }
         }
-        applied
+        playback.checked = None;
+        true
     }
 
     #[cfg(target_os = "macos")]
@@ -251,7 +266,9 @@ impl RemoteInput for DryRun {
             *self.playback.lock().unwrap() = Some(PlaybackState {
                 source,
                 playing: Some(true),
-                captions: (source == VideoSource::YouTube).then_some(false),
+                captions: Some(false),
+                library_available: source == VideoSource::Jellyfin,
+                intro_available: source == VideoSource::Jellyfin,
                 duration_seconds: Some(600),
             });
         }
@@ -312,6 +329,9 @@ impl RemoteInput for DryRun {
             return false;
         };
         match action {
+            PlaybackAction::OpenLibrary if state.library_available => {}
+            PlaybackAction::SkipIntro if state.intro_available => state.intro_available = false,
+            PlaybackAction::SkipIntro | PlaybackAction::OpenLibrary => return false,
             PlaybackAction::Play => state.playing = Some(true),
             PlaybackAction::Pause => state.playing = Some(false),
             PlaybackAction::ToggleCaptions => {

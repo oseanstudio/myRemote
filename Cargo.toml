@@ -1,6 +1,6 @@
 [package]
 name = "myremote"
-version = "2.19.0"
+version = "2.20.0"
 edition = "2021"
 rust-version = "1.90"
 license = "MIT"
@@ -45,7 +45,7 @@ objc2 = "0.6"
 objc2-app-kit = { version = "0.3", default-features = false, features = [
     "std", "libc", "NSAlert", "NSApplication", "NSButton", "NSCell", "NSControl",
     "NSImage", "NSMenu", "NSMenuItem", "NSPasteboard", "NSResponder", "NSRunningApplication", "NSStatusBar",
-    "NSStatusBarButton", "NSStatusItem", "NSView", "NSWorkspace", "objc2-core-foundation",
+    "NSStatusBarButton", "NSStatusItem", "NSView", "NSWorkspace", "objc2-core-foundation", "block2",
 ] }
 objc2-core-foundation = { version = "0.3", default-features = false, features = [
     "std", "CFNumber", "CFPreferences", "CFString",

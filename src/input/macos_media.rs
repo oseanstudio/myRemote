@@ -6,12 +6,14 @@ use std::time::{Duration, Instant};
 
 use myremote::{PlaybackAction, PlaybackState, VideoSource};
 use objc2::rc::{autoreleasepool, Retained};
-use objc2_app_kit::{NSRunningApplication, NSWorkspace};
+use objc2_app_kit::{NSRunningApplication, NSWorkspace, NSWorkspaceOpenConfiguration};
+use objc2_foundation::{NSArray, NSString, NSURL};
 
 use super::platform::{can_post_input, post_key, Desktop, OwnedCf};
 
 #[link(name = "ApplicationServices", kind = "framework")]
 unsafe extern "C" {
+    fn AXUIElementPerformAction(element: *const c_void, action: *const c_void) -> i32;
     fn AXUIElementCreateApplication(pid: i32) -> *const c_void;
     fn AXUIElementCreateSystemWide() -> *const c_void;
     fn AXUIElementSetMessagingTimeout(element: *const c_void, seconds: f32) -> i32;
@@ -116,6 +118,7 @@ struct BrowserVideo {
     app: Retained<NSRunningApplication>,
     page: OwnedCf,
     source: VideoSource,
+    library: Option<String>,
     fingerprint: u64,
 }
 
@@ -163,6 +166,10 @@ impl BrowserVideo {
             app,
             page,
             source,
+            library: url
+                .as_deref()
+                .filter(|_| source == VideoSource::Jellyfin)
+                .and_then(library_url),
             fingerprint: key.finish(),
         })
     }
@@ -172,6 +179,8 @@ impl BrowserVideo {
             source: self.source,
             playing: None,
             captions: None,
+            library_available: self.library.is_some(),
+            intro_available: false,
             duration_seconds: None,
         };
         find_element(self.page, |element| {
@@ -189,13 +198,11 @@ impl BrowserVideo {
                     });
                 }
             }
-            if !element.attribute(c"AXRole").is_ok_and(|role| {
-                role.is(c"AXButton") || role.is(c"AXCheckBox") || role.is(c"AXToggleButton")
-            }) || flag(element, c"AXHidden") == Some(true)
-                || flag(element, c"AXEnabled") == Some(false)
-            {
+            if !enabled_button(element) {
                 return false;
             }
+            let jellyfin = state.source == VideoSource::Jellyfin;
+            let mut subtitles = jellyfin && has_dom_class(element, &["btnSubtitles"]);
             for attribute in [c"AXTitle", c"AXDescription", c"AXHelp"] {
                 let label = element
                     .attribute(attribute)
@@ -203,6 +210,12 @@ impl BrowserVideo {
                     .and_then(|value| text(&value));
                 let Some(label) = label else { continue };
                 match label.trim().to_ascii_lowercase().as_str() {
+                    "skip intro"
+                        if jellyfin && !has_dom_class(element, &["skip-button-hidden", "hide"]) =>
+                    {
+                        state.intro_available = true
+                    }
+                    "subtitles" if jellyfin => subtitles = true,
                     "pause" | "pause (k)" if state.playing.is_none() => state.playing = Some(true),
                     "play" | "play (k)" if state.playing.is_none() => state.playing = Some(false),
                     label
@@ -216,9 +229,15 @@ impl BrowserVideo {
                     _ => {}
                 }
             }
+            if subtitles && !has_dom_class(element, &["hide"]) {
+                state.captions = flag(element, c"AXPressed")
+                    .or_else(|| previous.and_then(|p| p.captions))
+                    .or(Some(false));
+            }
             state.duration_seconds.is_some()
                 && state.playing.is_some()
-                && (state.source == VideoSource::Jellyfin || state.captions.is_some())
+                && state.captions.is_some()
+                && (state.source == VideoSource::YouTube || state.intro_available)
         });
         // Jellyfin hides the playback controls a few seconds after they are
         // used. Keep the last observed information for this same document.
@@ -248,27 +267,73 @@ pub(super) fn playback_state(previous: Option<BrowserPlayback>) -> Option<Browse
     })
 }
 
-pub(super) fn playback_action(source: VideoSource, action: PlaybackAction) -> bool {
+pub(super) fn playback_action(
+    source: VideoSource,
+    action: PlaybackAction,
+    cached: Option<BrowserPlayback>,
+) -> Option<BrowserPlayback> {
+    let mut cached = cached.filter(|p| p.state.source == source)?;
     if !can_post_input() || Desktop::focused_text_field().is_some() {
-        return false;
+        return None;
     }
     autoreleasepool(|_| {
-        let video = BrowserVideo::foreground().filter(|video| video.source == source)?;
+        let video = BrowserVideo::foreground()
+            .filter(|video| video.source == source && video.fingerprint == cached.fingerprint)?;
         let app = video.app.clone();
         let key = match action {
+            PlaybackAction::OpenLibrary => {
+                let url = NSURL::URLWithString(&NSString::from_str(video.library.as_deref()?))?;
+                if !video.still_focused() {
+                    return None;
+                }
+                let workspace = NSWorkspace::sharedWorkspace();
+                // A different default browser might have no Jellyfin login.
+                if app
+                    .bundleIdentifier()
+                    .and_then(|id| Player::identify(&id.to_string()))
+                    == Some(Player::Browser)
+                {
+                    workspace.openURLs_withApplicationAtURL_configuration_completionHandler(
+                        &NSArray::from_slice(&[&*url]),
+                        &*app.bundleURL()?,
+                        &NSWorkspaceOpenConfiguration::configuration(),
+                        None,
+                    );
+                    return Some(cached);
+                }
+                return workspace.openURL(&url).then_some(cached);
+            }
+            PlaybackAction::SkipIntro => {
+                if source != VideoSource::Jellyfin || !cached.state.intro_available {
+                    return None;
+                }
+                let button = find_element(retain(&video.page), |e| {
+                    enabled_button(e) && intro_button(e)
+                })?;
+                video.press(&button)?;
+                cached.state.intro_available = false;
+                return Some(cached);
+            }
+            PlaybackAction::ToggleCaptions | PlaybackAction::SetCaptions(_)
+                if source == VideoSource::Jellyfin =>
+            {
+                cached.state.captions =
+                    Some(video.change_subtitles(action, cached.state.captions?)?);
+                return Some(cached);
+            }
             PlaybackAction::SkipForward => 37,  // L
             PlaybackAction::SkipBackward => 38, // J
             PlaybackAction::Play | PlaybackAction::Pause => {
                 let playing = video.state(None).playing?;
                 if playing == (action == PlaybackAction::Play) {
-                    return Some(true);
+                    return Some(cached);
                 }
                 40 // K
             }
             PlaybackAction::ToggleCaptions | PlaybackAction::SetCaptions(_) => {
                 let enabled = video.state(None).captions?;
                 if action == PlaybackAction::SetCaptions(enabled) {
-                    return Some(true);
+                    return Some(cached);
                 }
                 8 // C
             }
@@ -276,9 +341,190 @@ pub(super) fn playback_action(source: VideoSource, action: PlaybackAction) -> bo
         if !app.isActive() || Desktop::focused_text_field().is_some() {
             return None;
         }
-        Some(post_key(key, 0, &[]))
+        post_key(key, 0, &[]).then_some(cached)
     })
-    .unwrap_or(false)
+}
+
+// Keep the server's base path and router style, dropping all player parameters.
+fn library_url(url: &str) -> Option<String> {
+    let (scheme, rest) = url.split_once("://")?;
+    let (host, _) = rest.split_once('/')?;
+    if !matches!(scheme, "http" | "https")
+        || host.is_empty()
+        || host.contains(['@', '?', '#'])
+        || url.contains('\\')
+        || url.contains(char::is_whitespace)
+        || url.contains(char::is_control)
+    {
+        return None;
+    }
+    let page = url.split(['?', '#']).next()?;
+    let router = if url
+        .split_once('#')
+        .is_some_and(|(_, route)| route.starts_with("!/"))
+    {
+        "#!/"
+    } else {
+        "#/"
+    };
+    let (dir, file) = page.rsplit_once('/')?;
+    let base = match file {
+        "video" | "videoosd.html" => format!("{dir}/"),
+        "" | "index.html" => page.to_owned(),
+        _ if url.contains('#') => page.to_owned(),
+        _ => return None,
+    };
+    let home = if url.contains("videoosd.html") {
+        "home.html"
+    } else {
+        "home"
+    };
+    Some(format!("{base}{router}{home}"))
+}
+
+fn enabled_button(element: &OwnedCf) -> bool {
+    element.attribute(c"AXRole").is_ok_and(|role| {
+        role.is(c"AXButton") || role.is(c"AXCheckBox") || role.is(c"AXToggleButton")
+    }) && flag(element, c"AXHidden") != Some(true)
+        && flag(element, c"AXEnabled") != Some(false)
+}
+
+fn labelled(element: &OwnedCf, label: &str) -> bool {
+    [c"AXTitle", c"AXDescription", c"AXHelp", c"AXValue"]
+        .into_iter()
+        .any(|key| {
+            attribute_text(element, key).is_some_and(|s| s.trim().eq_ignore_ascii_case(label))
+        })
+}
+
+fn intro_button(element: &OwnedCf) -> bool {
+    labelled(element, "Skip Intro") && !has_dom_class(element, &["skip-button-hidden", "hide"])
+}
+
+fn subtitle_button(element: &OwnedCf) -> bool {
+    (has_dom_class(element, &["btnSubtitles"]) || labelled(element, "Subtitles"))
+        && !has_dom_class(element, &["hide"])
+}
+
+// Jellyfin marks the selected row with an aria-hidden icon. Prefer any actual
+// selection state, then the secondary-track option, then this document's last
+// successful change. "Off" is immediately followed by the first primary track.
+fn subtitle_choice(
+    action: PlaybackAction,
+    previous: bool,
+    off_selected: Option<bool>,
+    secondary: bool,
+) -> bool {
+    match action {
+        PlaybackAction::SetCaptions(enabled) => enabled,
+        _ => off_selected.unwrap_or(!secondary && !previous),
+    }
+}
+
+impl BrowserVideo {
+    fn still_focused(&self) -> bool {
+        self.app.isActive()
+            && Desktop::focused_text_field().is_none()
+            && Self::foreground().is_some_and(|video| video.fingerprint == self.fingerprint)
+    }
+
+    fn press(&self, button: &OwnedCf) -> Option<()> {
+        let press = OwnedCf::string(c"AXPress")?;
+        (self.still_focused()
+            && enabled_button(button)
+            && unsafe { AXUIElementPerformAction(button.0, press.0) } == 0)
+            .then_some(())
+    }
+
+    fn change_subtitles(&self, action: PlaybackAction, previous: bool) -> Option<bool> {
+        let find_button = || {
+            find_element(retain(&self.page), |e| {
+                enabled_button(e) && subtitle_button(e)
+            })
+        };
+        let button = find_button().or_else(|| {
+            // Jellyfin removes its controls from the AX tree after a few seconds.
+            // Return reveals them only when focus is on the web document itself.
+            let browser = OwnedCf::new(unsafe {
+                AXUIElementCreateApplication(self.app.processIdentifier())
+            })?;
+            let focus = browser.attribute(c"AXFocusedUIElement").ok()?;
+            if !unsafe { CFEqual(focus.0, self.page.0) }
+                || !self.still_focused()
+                || !post_key(36, 0, &[])
+            {
+                return None;
+            }
+            std::thread::sleep(Duration::from_millis(100));
+            find_button()
+        })?;
+        if let Some(enabled) = flag(&button, c"AXPressed") {
+            if action == PlaybackAction::SetCaptions(enabled) {
+                return Some(enabled);
+            }
+            self.press(&button)?;
+            return Some(!enabled);
+        }
+        self.press(&button)?;
+        let deadline = Instant::now() + Duration::from_millis(600);
+        while Instant::now() < deadline && self.app.isActive() {
+            std::thread::sleep(Duration::from_millis(35));
+            if let Some((row, enabled)) = subtitle_row(&self.page, action, previous) {
+                self.press(&row)?;
+                return Some(enabled);
+            }
+        }
+        None
+    }
+}
+
+fn subtitle_row(page: &OwnedCf, action: PlaybackAction, previous: bool) -> Option<(OwnedCf, bool)> {
+    let heading = find_element(retain(page), |e| {
+        (e.attribute(c"AXRole").is_ok_and(|r| r.is(c"AXHeading"))
+            || has_dom_class(e, &["actionSheetTitle"]))
+            && flag(e, c"AXHidden") != Some(true)
+            && (labelled(e, "Subtitles")
+                || find_element(retain(e), |n| labelled(n, "Subtitles")).is_some())
+    })?;
+    let mut sheet = heading;
+    for _ in 0..8 {
+        sheet = sheet.attribute(c"AXParent").ok()?;
+        if is_web_area(&sheet) {
+            return None;
+        }
+        if !has_dom_class(&sheet, &["actionSheetContent", "actionSheet"])
+            && !sheet
+                .attribute(c"AXSubrole")
+                .is_ok_and(|r| r.is(c"AXDialog"))
+            && !sheet.attribute(c"AXRole").is_ok_and(|r| r.is(c"AXDialog"))
+        {
+            continue;
+        }
+        let mut secondary = false;
+        let mut off = None;
+        let track = find_element(sheet, |e| {
+            if !enabled_button(e) {
+                return false;
+            }
+            if labelled(e, "Secondary Subtitles") {
+                secondary = true;
+                return false;
+            }
+            if labelled(e, "Off") {
+                off = Some(retain(e));
+                return false;
+            }
+            off.is_some()
+                && !["Back", "Cancel", "Close"]
+                    .iter()
+                    .any(|name| labelled(e, name))
+        })?;
+        let off = off?;
+        let selected = flag(&off, c"AXSelected").or_else(|| flag(&off, c"AXPressed"));
+        let enable = subtitle_choice(action, previous, selected, secondary);
+        return Some((if enable { track } else { off }, enable));
+    }
+    None
 }
 
 fn video_source(url: &str, jellyfin_title: bool) -> Option<VideoSource> {
@@ -514,7 +760,56 @@ fn find_element(root: OwnedCf, mut matches: impl FnMut(&OwnedCf) -> bool) -> Opt
 
 #[cfg(test)]
 mod tests {
-    use super::{clock_seconds, handle, video_source, Player, VideoSource};
+    use super::{
+        clock_seconds, handle, library_url, subtitle_choice, video_source, PlaybackAction, Player,
+        VideoSource,
+    };
+
+    #[test]
+    fn library_keeps_the_active_origin_and_discards_player_parameters() {
+        assert_eq!(
+            library_url("http://[::1]:8096/prefix/web/index.html?auth=temporary#!/video?id=1")
+                .as_deref(),
+            Some("http://[::1]:8096/prefix/web/index.html#!/home")
+        );
+        assert_eq!(
+            library_url("https://host/web/#/video?item=12").as_deref(),
+            Some("https://host/web/#/home")
+        );
+        assert_eq!(
+            library_url("https://host/web/video").as_deref(),
+            Some("https://host/web/#/home")
+        );
+        assert_eq!(
+            library_url("https://host/web/index.html#!/videoosd.html?id=1").as_deref(),
+            Some("https://host/web/index.html#!/home.html")
+        );
+        for url in [
+            "https://user:secret@host/web/index.html#!/video",
+            "http:///web/#/video",
+            "file:///web/#/video",
+            "https://host/other",
+            "https://invalid host/web/#/video",
+        ] {
+            assert_eq!(library_url(url), None);
+        }
+    }
+
+    #[test]
+    fn subtitle_toggle_prefers_the_visible_menu_over_cached_state() {
+        use PlaybackAction::{SetCaptions, ToggleCaptions};
+        assert!(subtitle_choice(ToggleCaptions, true, Some(true), false));
+        assert!(!subtitle_choice(ToggleCaptions, false, Some(false), false));
+        assert!(!subtitle_choice(ToggleCaptions, false, None, true));
+        assert!(subtitle_choice(ToggleCaptions, false, None, false));
+        assert!(!subtitle_choice(ToggleCaptions, true, None, false));
+        assert!(!subtitle_choice(
+            SetCaptions(false),
+            false,
+            Some(true),
+            false
+        ));
+    }
 
     #[test]
     fn browser_uses_player_keys_instead_of_global_media_keys() {
