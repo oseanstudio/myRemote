@@ -889,21 +889,24 @@ async def exercise_media(port, credentials, expect):
         await start_remote(client)
         events = RemoteEvents(client, "MediaControlStatus", "_iMC", "NowPlayingInfo", "SupportedActions")
 
-        async def cards(token=None):
-            result = await command(client, "FetchUpNextInfoEvent", {"PaginationTokenKey": token})
-            assert result["_c"]["PaginationTokenKey"] is None
-            archive = plistlib.loads(result["_c"]["UpNextInfosKey"])
-            objects = archive["$objects"]
-            items = objects[archive["$top"]["root"].data]["NS.objects"]
-            result = {}
-            for item in items:
-                item = objects[item.data]
-                assert objects[item["$class"].data]["$classname"] == "TVRCUpNextInfo"
-                media = objects[item["mediaInfo"].data]
-                url = objects[item["actionURL"].data]
-                result[objects[media["title"].data]] = (
-                    objects[media["identifier"].data], objects[url["NS.relative"].data])
-            return result
+        async def check_compatibility():
+            # On connect iOS can subscribe, send one-way fetches and also
+            # request the first page before the Mac detects any player.
+            await command(client, "_interest", {"_regEvents": ["SupportedActions"]})
+            client.send_opack(FrameType.E_OPACK, {"_i": "FetchSupportedActionsEvent", "_t": 1, "_c": {}})
+            for name, params in [
+                ("FetchSupportedActionsEvent", {}),
+                ("FetchUpNextInfoEvent", {"PaginationTokenKey": None}),
+                ("FetchUpNextInfoEvent", {"PaginationTokenKey": "next"}),
+                ("PlayMediaEvent", {"IdentifierKey": "myremote.library", "KindKey": 1}),
+            ]:
+                assert (await command(client, name, params))["_c"] == {}
+            reply = await command(client, "MediaControlCommand", {"MediaControlCommand": 12})
+            assert reply["_c"] == {"_cse": False}
+            # The query response is a barrier for any unsolicited events.
+            assert events.events.empty(), await events.events.get()
+
+        await check_compatibility()
 
         async def state(flags, expected_player, caption_options, captions_enabled):
             assert (await events.expect("MediaControlStatus"))["MediaControlFlags"] == flags
@@ -920,10 +923,7 @@ async def exercise_media(port, credentials, expect):
         assert expect(r"^Received (.*)$")[1] == "button play_pause"
         media = await state(0x0733, "myRemote.YouTube", True, False)
         assert media["playbackRate"] == 1.0 and media["duration"] == 600
-        await command(client, "FetchSupportedActionsEvent", {})
-        assert (await events.expect("SupportedActions"))["GuideSupportedKey"] is False
-        assert not await cards()
-        await command(client, "PlayMediaEvent", {"IdentifierKey": "myremote.library", "KindKey": 1})
+        await check_compatibility()
         await command(client, "_mcc", {"_mcc": 3})
 
         await command(client, "_mcc", {"_mcc": 7, "_skpS": float("inf")})
@@ -942,35 +942,21 @@ async def exercise_media(port, credentials, expect):
         await state(0x0733, "myRemote.YouTube", True, True)
         await command(client, "HIDCommand", {"HIDCommand": 7, "HIDButtonState": 2})
         expect(r"^Received button home$")
-        assert (await events.expect("SupportedActions"))["GuideSupportedKey"] is True
-        await state(0x0737, "myRemote.Jellyfin", True, False)
-        actions = await cards()
-        assert actions == {
-            "Jellyfin Library": ("myremote.library", "myremote://jellyfin/library"),
-            "Skip Intro": ("myremote.intro", "myremote://jellyfin/intro"),
-            "Toggle Subtitles": ("myremote.subtitles", "myremote://jellyfin/subtitles"),
-        }
-        assert not await cards("another page")
+        await state(0x0733, "myRemote.Jellyfin", False, "$null")
+        await check_compatibility()
         await command(client, "HIDCommand", {"HIDCommand": 17, "HIDButtonState": 1})
         await command(client, "HIDCommand", {"HIDCommand": 17, "HIDButtonState": 2})
         assert expect(r"^Received (.*)$")[1] == "playback Jellyfin OpenLibrary"
         await command(client, "MediaControlCommand", {"MediaControlCommand": 13, "MediaCaptionSetting": 4})
         assert expect(r"^Received (.*)$")[1] == "playback Jellyfin ToggleCaptions"
-        await state(0x0737, "myRemote.Jellyfin", True, True)
-        await command(client, "PlayMediaEvent", {"TVRCURLKey": "https://example.invalid"})
-        await command(client, "PlayMediaEvent", {"IdentifierKey": "myremote.intro",
-                                                 "TVRCURLKey": "myremote://jellyfin/library"})
-        await command(client, "PlayMediaEvent", {"TVRCURLKey": actions["Toggle Subtitles"][1]})
-        assert expect(r"^Received (.*)$")[1] == "playback Jellyfin ToggleCaptions"
-        await state(0x0737, "myRemote.Jellyfin", True, False)
-        await command(client, "PlayMediaEvent", {"IdentifierKey": actions["Jellyfin Library"][0], "KindKey": 1})
-        assert expect(r"^Received (.*)$")[1] == "playback Jellyfin OpenLibrary"
         await command(client, "MediaControlCommand", {"MediaControlCommand": 3})
         assert expect(r"^Received (.*)$")[1] == "playback Jellyfin SkipIntro"
-        await state(0x0733, "myRemote.Jellyfin", True, False)
-        assert "Skip Intro" not in await cards()
-        await command(client, "_mcc", {"_mcc": 3})
-        await command(client, "PlayMediaEvent", {"TVRCURLKey": actions["Skip Intro"][1]})
+        # Local-only changes must not send media updates. Request a snapshot
+        # to confirm the stable flags and archive after the next player poll.
+        await asyncio.sleep(1.2)
+        await check_compatibility()
+        await command(client, "FetchCurrentNowPlayingInfoEvent", {})
+        await state(0x0733, "myRemote.Jellyfin", False, "$null")
         await command(client, "_mcc", {"_mcc": 7, "_skpS": -10.0})
         assert expect(r"^Received (.*)$")[1] == "playback Jellyfin SkipBackward"
 

@@ -799,7 +799,7 @@ impl CompanionSession {
             }
             if matches!(
                 self.current_identifier.as_deref(),
-                Some("_tiC" | "_mcc" | "MediaControlCommand" | "ToggleCaptions" | "PlayMediaEvent")
+                Some("_tiC" | "_mcc" | "MediaControlCommand" | "ToggleCaptions")
             ) {
                 if !is_event {
                     self.send_response(xid, None, 0).await?;
@@ -943,7 +943,6 @@ impl CompanionSession {
                                     .await?
                             }
                             "_iMC" => self.send_legacy_media_flags(None).await?,
-                            "SupportedActions" => self.send_supported_actions().await?,
                             "NowPlayingInfo" => self.send_now_playing().await?,
                             "SystemStatus" | "TVSystemStatus" => {
                                 self.send_event(event, None, Some(awake())).await?
@@ -967,39 +966,6 @@ impl CompanionSession {
                     .await?;
             }
             Some("FetchAttentionState") => self.send_response(xid, Some(awake()), 0).await?,
-            Some("FetchSupportedActionsEvent") => {
-                if !is_event {
-                    self.send_response(xid, None, 0).await?;
-                }
-                self.send_supported_actions().await?;
-            }
-            Some("FetchUpNextInfoEvent") => {
-                if !is_event {
-                    let first_page =
-                        matches!(content.get("PaginationTokenKey"), None | Some(Value::Null));
-                    let playback = self
-                        .playback
-                        .filter(|_| first_page && self.remote_started());
-                    if playback.is_some_and(|p| p.source == VideoSource::Jellyfin) {
-                        self.pairing
-                            .milestone(self.connection_number, "Remote requested Jellyfin cards");
-                    }
-                    self.send_response(xid, Some(remote_media::up_next(playback)), 0)
-                        .await?;
-                }
-            }
-            Some("PlayMediaEvent") => {
-                if self.remote_started() {
-                    if let Some(action) = remote_media::card_action(self.playback, content) {
-                        self.pairing
-                            .milestone(self.connection_number, "Jellyfin card selected");
-                        self.queue_playback_action(action, None);
-                    }
-                }
-                if !is_event {
-                    self.send_response(xid, None, 0).await?;
-                }
-            }
             Some("FetchMediaControlStatus") => {
                 self.send_response(xid, Some(self.media_flags()), 0).await?
             }
@@ -1083,6 +1049,9 @@ impl CompanionSession {
                 )
                 .await?;
             }
+            // This intentionally includes FetchSupportedActionsEvent and
+            // FetchUpNextInfoEvent. Keep 2.19's empty acknowledgement rather
+            // than sending unsolicited actions or an archived card list.
             _ if xid.is_some() && !is_event => self.send_response(xid, None, 0).await?,
             _ => {}
         }
@@ -1110,14 +1079,10 @@ impl CompanionSession {
 
     pub(crate) async fn update_playback(&mut self, next: Option<PlaybackState>) -> Result<()> {
         let next = next.filter(|_| self.watches_playback() && self.input.playback_enabled());
-        if next != self.playback {
-            if self.playback.map(|old| old.source) != next.map(|new| new.source) {
+        let previous = std::mem::replace(&mut self.playback, next);
+        if remote_media::advertised(previous) != remote_media::advertised(next) {
+            if previous.map(|old| old.source) != next.map(|new| new.source) {
                 self.seek_hold = None;
-            }
-            let guide_changed = remote_media::guide(self.playback) != remote_media::guide(next);
-            self.playback = next;
-            if guide_changed {
-                self.send_supported_actions().await?;
             }
             let player = match next.map(|state| state.source) {
                 Some(VideoSource::Jellyfin) => 1,
@@ -1440,7 +1405,7 @@ impl CompanionSession {
                 .playback
                 .is_some_and(|p| p.source == VideoSource::Jellyfin)
         {
-            if remote_media::guide(self.playback) {
+            if self.playback.is_some_and(|p| p.library_available) {
                 self.queue_playback_action(PlaybackAction::OpenLibrary, None);
             }
         } else if matches!(button, "play_pause" | "home") && self.input.playback_enabled() {
@@ -1497,14 +1462,6 @@ impl CompanionSession {
         .await
     }
 
-    async fn send_supported_actions(&mut self) -> Result<()> {
-        let flags = Value::dict(vec![Value::kv(
-            "GuideSupportedKey",
-            Value::Bool(remote_media::guide(self.playback)),
-        )]);
-        self.send_event("SupportedActions", None, Some(flags)).await
-    }
-
     async fn send_now_playing(&mut self) -> Result<()> {
         self.send_event(
             "NowPlayingInfo",
@@ -1539,7 +1496,11 @@ impl CompanionSession {
                 self.queue_playback_action(action, None);
                 None
             }
-            Some(3) if remote_media::intro(self.playback) => {
+            Some(3)
+                if self
+                    .playback
+                    .is_some_and(|p| p.source == VideoSource::Jellyfin && p.intro_available) =>
+            {
                 self.queue_playback_action(PlaybackAction::SkipIntro, None);
                 None
             }
@@ -1613,21 +1574,14 @@ impl CompanionSession {
                 self.seek_hold = None;
                 None
             }
-            Some(12) => {
-                let enabled = self
-                    .playback
-                    .and_then(|state| state.captions)
-                    .unwrap_or(false);
-                let setting = if self.current_identifier.as_deref() == Some("MediaControlCommand") {
-                    Value::kv(
-                        "MediaCaptionSetting",
-                        Value::Int(if enabled { 2 } else { 3 }),
-                    )
-                } else {
-                    Value::kv("_cse", Value::Bool(enabled))
-                };
-                Some(Value::dict(vec![setting]))
-            }
+            Some(12) => Some(Value::dict(vec![Value::kv(
+                "_cse",
+                Value::Bool(
+                    remote_media::advertised(self.playback)
+                        .and_then(|state| state.captions)
+                        .unwrap_or(false),
+                ),
+            )])),
             Some(13) => {
                 let action = match content
                     .get("MediaCaptionSetting")

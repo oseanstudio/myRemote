@@ -71,13 +71,11 @@ While a Jellyfin or YouTube video page is in the foreground, myRemote uses macOS
 
 ### Jellyfin Web controls on Mac
 
-Keep the video tab in front. Apple TV Remote decides which controls appear on each iPhone.
+Keep the video tab in front. Version 2.20.1 restores the 2.19 connection behavior after reports of Apple TV Remote closing on connect. myRemote no longer advertises extra buttons or sends Continue Watching cards. The regular skip controls remain available. If your phone sends any of the following commands, myRemote can still handle them.
 
 - **Guide** opens the active server’s library in the current browser. myRemote reads the local player address and drops the video parameters. It sends no server address to the phone.
 - **Subtitles** toggles between Off and the first available track in the English Jellyfin Web menu. If the browser hides the selected track, myRemote uses its last selection for this page and initially assumes Off. A manual change in Jellyfin may take another tap. If the controls are hidden, move the pointer over the video.
-- **Next Track** is advertised while the player exposes a **Skip Intro** button. It presses that button only. A late tap cannot advance to another episode.
-
-**Continue Watching experiment** — When the iPhone requests Up Next during playback, myRemote offers the available actions as cards. InSight is a separate Apple feature. Card display depends on iOS. To see whether the phone requested or selected cards, check **Beta → Connection Report…** immediately after opening the panel.
+- **Next Track** presses **Skip Intro** only while the player exposes that button. A late tap cannot advance to another episode.
 
 ### Receive AirPlay audio on Mac
 
