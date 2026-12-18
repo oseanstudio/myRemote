@@ -24,13 +24,14 @@ use crate::remote_keyboard::{KeyboardField, KeyboardInput, KeyboardSession};
 use crate::remote_media;
 use crate::srp::SrpServer;
 use crate::tlv::{self, tags};
-use crate::{FrameType, PlaybackAction, PlaybackState, VideoSource};
+use crate::{FrameType, JellyfinButtons, PlaybackAction, PlaybackState, VideoSource};
 
 pub const DEVICE_MODEL: &str = "AppleTV14,1";
 pub(crate) const SOURCE_VERSION: &str = "715.2";
 const REMOTE_SERVICE: &str = "com.apple.tvremoteservices";
 const DEFAULT_TOUCH_SIZE: f64 = 1000.0;
-const SCROLL_STRIP_START: f64 = 0.85;
+const SCROLL_SLOP: f64 = 6.0; // normalized touch units
+const BUTTON_DISCONNECT_WINDOW: Duration = Duration::from_secs(5);
 const SWIPE_MIN_DISTANCE: f64 = 150.0; // touchpad units; the surface is 1000x1000
 const TAP_MAX_DISTANCE: f64 = 60.0; // below this a touch sequence counts as a tap
 const MULTI_TAP_WINDOW: Duration = Duration::from_millis(500);
@@ -254,6 +255,10 @@ pub(crate) struct CompanionSession {
     keyboard_edit_scope: Option<KeyboardEditScope>,
     focus_missing: bool,
     playback: Option<PlaybackState>,
+    advertised: Option<PlaybackState>,
+    guide_requested: bool,
+    user_interacted: bool,
+    button_offer: Option<(Instant, JellyfinButtons)>,
     media_commands: Option<MediaCommands>,
     seek_hold: Option<SeekHold>,
     next_event_id: u32,
@@ -310,6 +315,10 @@ impl CompanionSession {
             keyboard_edit_scope: None,
             focus_missing: false,
             playback: None,
+            advertised: None,
+            guide_requested: false,
+            user_interacted: false,
+            button_offer: None,
             media_commands: None,
             seek_hold: None,
             next_event_id: 0x8000_0000 | rand::random::<u32>(),
@@ -821,6 +830,7 @@ impl CompanionSession {
                         .and_then(Value::as_int)
                         .and_then(|id| u32::try_from(id).ok());
                     self.start_remote();
+                    self.reset_buttons();
                 }
                 self.send_response(
                     xid,
@@ -837,6 +847,7 @@ impl CompanionSession {
                     return Ok(());
                 }
                 self.start_remote();
+                self.reset_buttons();
                 let version = content
                     .get("ProtocolVersionKey")
                     .and_then(Value::as_str)
@@ -943,6 +954,7 @@ impl CompanionSession {
                                     .await?
                             }
                             "_iMC" => self.send_legacy_media_flags(None).await?,
+                            "SupportedActions" => self.guide_requested = true,
                             "NowPlayingInfo" => self.send_now_playing().await?,
                             "SystemStatus" | "TVSystemStatus" => {
                                 self.send_event(event, None, Some(awake())).await?
@@ -966,6 +978,17 @@ impl CompanionSession {
                     .await?;
             }
             Some("FetchAttentionState") => self.send_response(xid, Some(awake()), 0).await?,
+            Some("FetchSupportedActionsEvent") => {
+                self.guide_requested = true;
+                if !is_event && xid.is_some() {
+                    self.send_response(xid, None, 0).await?;
+                }
+                // An earlier request is fulfilled by the next player poll
+                // after interaction. Never send a negative capability at startup.
+                if self.advertised.is_some_and(|p| p.library_available) {
+                    self.send_guide(true).await?;
+                }
+            }
             Some("FetchMediaControlStatus") => {
                 self.send_response(xid, Some(self.media_flags()), 0).await?
             }
@@ -1049,9 +1072,7 @@ impl CompanionSession {
                 )
                 .await?;
             }
-            // This intentionally includes FetchSupportedActionsEvent and
-            // FetchUpNextInfoEvent. Keep 2.19's empty acknowledgement rather
-            // than sending unsolicited actions or an archived card list.
+            // Keep FetchUpNextInfoEvent on the 2.19 empty reply path.
             _ if xid.is_some() && !is_event => self.send_response(xid, None, 0).await?,
             _ => {}
         }
@@ -1079,10 +1100,36 @@ impl CompanionSession {
 
     pub(crate) async fn update_playback(&mut self, next: Option<PlaybackState>) -> Result<()> {
         let next = next.filter(|_| self.watches_playback() && self.input.playback_enabled());
-        let previous = std::mem::replace(&mut self.playback, next);
-        if remote_media::advertised(previous) != remote_media::advertised(next) {
+        self.playback = next;
+        let selected = self.pairing.controls().jellyfin;
+        let mut buttons = if self.user_interacted && *self.role.borrow() == Role::Active {
+            selected
+        } else {
+            JellyfinButtons::default()
+        };
+        buttons.guide &= self.guide_requested;
+        let next = remote_media::advertised(next, buttons);
+        let previous = std::mem::replace(&mut self.advertised, next);
+        if previous != next {
             if previous.map(|old| old.source) != next.map(|new| new.source) {
                 self.seek_hold = None;
+            }
+            let guide = next.is_some_and(|p| p.library_available);
+            let had_guide = previous.is_some_and(|p| p.library_available);
+            let added_intro = next.is_some_and(|p| p.intro_available)
+                && !previous.is_some_and(|p| p.intro_available);
+            let has_subtitles =
+                |p: PlaybackState| p.source == VideoSource::Jellyfin && p.captions.is_some();
+            if (guide && !had_guide)
+                || added_intro
+                || (next.is_some_and(has_subtitles) && !previous.is_some_and(has_subtitles))
+            {
+                self.button_offer = Some((Instant::now(), selected));
+                self.pairing
+                    .milestone(self.connection_number, "Jellyfin buttons offered");
+            }
+            if guide != had_guide {
+                self.send_guide(guide).await?;
             }
             let player = match next.map(|state| state.source) {
                 Some(VideoSource::Jellyfin) => 1,
@@ -1369,6 +1416,7 @@ impl CompanionSession {
             Some(2) => {}
             _ => return Ok(()),
         }
+        self.user_interacted = true;
         self.record_input();
         if button == "menu" {
             self.pairing
@@ -1443,10 +1491,22 @@ impl CompanionSession {
         self.send_legacy_media_flags(xid).await
     }
 
+    fn reset_buttons(&mut self) {
+        self.user_interacted = false;
+        self.button_offer = None;
+        self.advertised = remote_media::advertised(self.playback, JellyfinButtons::default());
+    }
+
+    async fn send_guide(&mut self, available: bool) -> Result<()> {
+        let content = Value::dict(vec![Value::kv("GuideSupportedKey", Value::Bool(available))]);
+        self.send_event("SupportedActions", None, Some(content))
+            .await
+    }
+
     fn media_flags(&self) -> Value {
         Value::dict(vec![Value::kv(
             "MediaControlFlags",
-            Value::Int(remote_media::flags(self.playback)),
+            Value::Int(remote_media::flags(self.advertised)),
         )])
     }
 
@@ -1456,7 +1516,7 @@ impl CompanionSession {
             xid,
             Some(Value::dict(vec![Value::kv(
                 "_mcF",
-                Value::Int(remote_media::flags(self.playback)),
+                Value::Int(remote_media::flags(self.advertised)),
             )])),
         )
         .await
@@ -1466,7 +1526,7 @@ impl CompanionSession {
         self.send_event(
             "NowPlayingInfo",
             None,
-            Some(remote_media::now_playing(self.playback)),
+            Some(remote_media::now_playing(self.advertised)),
         )
         .await
     }
@@ -1577,7 +1637,7 @@ impl CompanionSession {
             Some(12) => Some(Value::dict(vec![Value::kv(
                 "_cse",
                 Value::Bool(
-                    remote_media::advertised(self.playback)
+                    self.advertised
                         .and_then(|state| state.captions)
                         .unwrap_or(false),
                 ),
@@ -1636,6 +1696,7 @@ impl CompanionSession {
         self.clear_touch();
         self.keyboard_probes = JoinSet::new();
         self.playback = None;
+        self.reset_buttons();
         self.seek_hold = None;
         self.media_commands = None;
         self.keyboard_edit_scope = None;
@@ -1848,6 +1909,7 @@ impl CompanionSession {
         };
         match phase {
             TouchPhase::Began => {
+                self.user_interacted = true;
                 // A touch stream takes over from the Select button so the
                 // same physical hold cannot trigger a second right click.
                 let press = self.select_pressed.take();
@@ -1859,7 +1921,7 @@ impl CompanionSession {
                 let scrolling = self.mode == TrackpadMode::Mouse
                     && !dragging
                     && !right_clicked
-                    && (self.touch_width * SCROLL_STRIP_START..=self.touch_width).contains(&x);
+                    && self.pairing.controls().in_scroll_strip(x, self.touch_width);
                 self.touch = Some(ActiveTouch {
                     origin: point,
                     last: point,
@@ -1880,9 +1942,24 @@ impl CompanionSession {
                 if touch.scrolling {
                     let dy = y.clamp(0.0, self.touch_height)
                         - touch.last.1.clamp(0.0, self.touch_height);
-                    if dy != 0.0 {
-                        self.input
-                            .scroll_vertical(dy * (DEFAULT_TOUCH_SIZE / self.touch_height));
+                    let delta = dy * (DEFAULT_TOUCH_SIZE / self.touch_height);
+                    // Keep the original position until the first real scroll.
+                    // Resting a finger never sends jitter, a click or a drag.
+                    if touch.distance == 0.0 && delta.abs() < SCROLL_SLOP {
+                        if phase == TouchPhase::Ended {
+                            self.clear_touch();
+                        }
+                        return;
+                    }
+                    if touch.distance == 0.0 {
+                        self.pairing
+                            .diagnostics
+                            .scroll_gestures
+                            .fetch_add(1, Ordering::Relaxed);
+                    }
+                    touch.distance += delta.abs();
+                    if delta != 0.0 {
+                        self.input.scroll_vertical(delta);
                     }
                     touch.last = point;
                     if phase == TouchPhase::Ended {
@@ -1972,6 +2049,17 @@ impl CompanionSession {
 
 impl Drop for CompanionSession {
     fn drop(&mut self) {
+        // A clean stop clears the offer. A handover parks the old socket.
+        // If the active client vanishes just after new buttons, fail closed
+        // so the next connection will not immediately repeat the experiment.
+        if let Some((sent, selected)) = self.button_offer {
+            if sent.elapsed() <= BUTTON_DISCONNECT_WINDOW
+                && *self.role.borrow() == Role::Active
+                && !*self.pairing.suspended.borrow()
+            {
+                self.pairing.pause_buttons(self.connection_number, selected);
+            }
+        }
         self.clear_touch();
         self.stop_remote();
         self.pairing

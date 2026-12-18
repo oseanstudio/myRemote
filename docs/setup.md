@@ -55,7 +55,7 @@ Sign out and back in, then run the AppImage as your desktop user. If FUSE is una
 | iPhone Remote | Desktop |
 | --- | --- |
 | Touch surface | Move the mouse pointer. Tap to click, double-tap to double-click, and hold for a right-click. Tap once, then hold the second tap and move to drag. |
-| Right edge of the touch surface | Start a vertical swipe in the rightmost 15% to scroll. The strip has no visible divider, and swipes that start outside it move the pointer. |
+| Right edge of the touch surface | Swipe one finger up or down in the rightmost 20% on Mac or 15% on Windows and Linux. The invisible strip is part of the touchpad. |
 | Direction buttons | Arrow keys. Start with `--mode dpad` to also map touch swipes to arrows and taps to Enter. |
 | Back | Escape |
 | TV button | Home key |
@@ -65,15 +65,19 @@ Sign out and back in, then run the AppImage as your desktop user. If FUSE is una
 
 On macOS, connect in Control Center and click an editable field, including a password field in an app. myRemote signals the iPhone to show its keyboard and forwards text, including completed swipe-typed words when the iPhone offers QuickPath. This uses the same Accessibility permission as pointer control. myRemote leaves the clipboard alone, and the contents of the Mac's text field stay on the Mac.
 
+**One-finger scrolling on Mac** — Move the pointer over the window you want to scroll. Lift your finger, then start a fresh swipe near the right edge of the Remote touchpad. Swipe up to read farther down, or down to go back up. Starting inside the strip keeps scrolling even if you drift toward the center. A swipe that starts outside it always moves the pointer. In the myRemote menu, **Right Edge Scrolling** lets you choose Narrow (15%), Standard (20%), Wide (25%) or Off. **Beta → Connection Report…** counts recognized scroll gestures. Scrolling requires mouse mode.
+
 On macOS, Play/Pause and TV control playback and fullscreen in the active browser or supported media player.
 
 While a Jellyfin or YouTube video page is in the foreground, myRemote uses macOS Accessibility to identify the player and advertise the built-in Remote's skip controls. This works with browsers that expose the foreground web page, including Zen. YouTube's shortcuts skip 10 seconds. In Jellyfin, set both **Skip forward length** and **Skip back length** to **10 seconds** in **Settings → Playback**. myRemote also reports subtitle availability when it can read the YouTube player's caption toggle.
 
 ### Jellyfin Web controls on Mac
 
-Keep the video tab in front. Version 2.20.1 restores the 2.19 connection behavior after reports of Apple TV Remote closing on connect. myRemote no longer advertises extra buttons or sends Continue Watching cards. The regular skip controls remain available. If your phone sends any of the following commands, myRemote can still handle them.
+Open **myRemote → Beta → Jellyfin Buttons** on the Mac. Turn on one button at a time or choose **Enable All**. These controls start off. Keep Jellyfin Web playing in the foreground, connect the iPhone, then move a finger on the touchpad. After the first touch or button press, myRemote offers available controls on the next player check. iOS decides which buttons appear. The normal skip controls still work independently.
 
-- **Guide** opens the active server’s library in the current browser. myRemote reads the local player address and drops the video parameters. It sends no server address to the phone.
+If the active connection drops unexpectedly within five seconds of offering buttons, myRemote pauses the extra buttons until you re-enable them or restart myRemote. **Beta → Connection Report…** shows recent offers and pauses. No custom Continue Watching cards are sent.
+
+- **Guide** is offered when Remote requests supported actions. It opens the active server’s library in the current browser. myRemote reads the local player address and drops the video parameters. It sends no server address to the phone.
 - **Subtitles** toggles between Off and the first available track in the English Jellyfin Web menu. If the browser hides the selected track, myRemote uses its last selection for this page and initially assumes Off. A manual change in Jellyfin may take another tap. If the controls are hidden, move the pointer over the video.
 - **Next Track** presses **Skip Intro** only while the player exposes that button. A late tap cannot advance to another episode.
 

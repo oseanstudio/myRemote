@@ -48,6 +48,20 @@ const HANDOFF_MUSIC: isize = 21;
 const HANDOFF_YOUTUBE: isize = 22;
 const HANDOFF_SHORTCUT: isize = 23;
 const OPEN_AT_LOGIN: isize = 24;
+const JELLYFIN_GUIDE: isize = 25;
+const JELLYFIN_SUBTITLES: isize = 26;
+const JELLYFIN_INTRO: isize = 27;
+const JELLYFIN_ALL: isize = 28;
+const SCROLL_OFF: isize = 29;
+const SCROLL_NARROW: isize = 30;
+const SCROLL_STANDARD: isize = 31;
+const SCROLL_WIDE: isize = 32;
+const SCROLL_WIDTHS: [(isize, &str, u8); 4] = [
+    (SCROLL_OFF, "Off", 0),
+    (SCROLL_NARROW, "Narrow (15%)", 15),
+    (SCROLL_STANDARD, "Standard (20%)", 20),
+    (SCROLL_WIDE, "Wide (25%)", 25),
+];
 const NEARBY_DIAGNOSTIC_TITLE: &str = "Run Nearby Diagnostic…";
 
 type NearbyDiagnostic = JoinHandle<io::Result<Option<String>>>;
@@ -87,6 +101,7 @@ define_class!(
         #[unsafe(method(menuNeedsUpdate:))]
         fn menu_needs_update(&self, menu: &NSMenu) {
             if !std::ptr::eq(menu, &*self.ivars().menu) {
+                self.refresh_control_menu(menu);
                 self.refresh_handoff_menu(menu);
                 self.refresh_nearby_menu(menu);
                 return;
@@ -285,6 +300,33 @@ define_class!(
                         (track, outcome)
                     }),
                 ));
+            }
+        }
+
+        #[unsafe(method(myRemoteChangeControl:))]
+        fn change_control(&self, sender: &NSMenuItem) {
+            let Some(state) = self.ivars().active.borrow().as_ref().map(|r| r.state.clone()) else {
+                return;
+            };
+            let mut settings = state.controls();
+            let buttons = &mut settings.jellyfin;
+            match sender.tag() {
+                JELLYFIN_GUIDE => buttons.guide = !buttons.guide,
+                JELLYFIN_SUBTITLES => buttons.subtitles = !buttons.subtitles,
+                JELLYFIN_INTRO => buttons.skip_intro = !buttons.skip_intro,
+                JELLYFIN_ALL => {
+                    let enable = *buttons == myremote::JellyfinButtons::default();
+                    *buttons = myremote::JellyfinButtons { guide: enable, subtitles: enable, skip_intro: enable };
+                }
+                tag => {
+                    let Some((_, _, percent)) = SCROLL_WIDTHS.iter().find(|entry| entry.0 == tag) else {
+                        return;
+                    };
+                    settings.scroll_percent = *percent;
+                }
+            }
+            if let Err(error) = state.save_controls(settings) {
+                self.alert("Could not save Remote controls", &error.to_string());
             }
         }
 
@@ -865,12 +907,68 @@ impl MenuController {
         menu.addItem(&item);
     }
 
+    fn refresh_control_menu(&self, menu: &NSMenu) {
+        let active = self.ivars().active.borrow();
+        let controls = active
+            .as_ref()
+            .map(|r| r.state.controls())
+            .unwrap_or_default();
+        let buttons = controls.jellyfin;
+        for (tag, checked) in [
+            (JELLYFIN_GUIDE, buttons.guide),
+            (JELLYFIN_SUBTITLES, buttons.subtitles),
+            (JELLYFIN_INTRO, buttons.skip_intro),
+        ]
+        .into_iter()
+        .chain(SCROLL_WIDTHS.map(|(tag, _, width)| (tag, width == controls.scroll_percent)))
+        {
+            if let Some(item) = menu.itemWithTag(tag) {
+                item.setEnabled(active.is_some());
+                item.setState(isize::from(checked));
+            }
+        }
+        if let Some(item) = menu.itemWithTag(JELLYFIN_ALL) {
+            item.setEnabled(active.is_some());
+            item.setTitle(if buttons == myremote::JellyfinButtons::default() {
+                objc2_foundation::ns_string!("Enable All")
+            } else {
+                objc2_foundation::ns_string!("Disable All")
+            });
+        }
+    }
+
+    fn control_submenu(&self, menu: &NSMenu, title: &str, choices: &[(isize, &str)]) {
+        let title = NSString::from_str(title);
+        let submenu = NSMenu::new(self.mtm());
+        submenu.setTitle(&title);
+        submenu.setAutoenablesItems(false);
+        submenu.setDelegate(Some(ProtocolObject::from_ref(self)));
+        for &(tag, label) in choices {
+            self.add_item(&submenu, label, Some(sel!(myRemoteChangeControl:)), tag);
+        }
+        let item = NSMenuItem::new(self.mtm());
+        item.setTitle(&title);
+        item.setSubmenu(Some(&submenu));
+        item.setEnabled(true);
+        menu.addItem(&item);
+    }
+
     fn add_beta_menu(&self, menu: &NSMenu) {
         let title = objc2_foundation::ns_string!("Beta");
         let beta = NSMenu::new(self.mtm());
         beta.setTitle(title);
         beta.setAutoenablesItems(false);
         beta.setDelegate(Some(ProtocolObject::from_ref(self)));
+        self.control_submenu(
+            &beta,
+            "Jellyfin Buttons",
+            &[
+                (JELLYFIN_GUIDE, "Guide — Open Library"),
+                (JELLYFIN_SUBTITLES, "Subtitles"),
+                (JELLYFIN_INTRO, "Next Track — Skip Intro"),
+                (JELLYFIN_ALL, "Enable All"),
+            ],
+        );
         self.add_item(
             &beta,
             "Music Handoff",
@@ -954,6 +1052,11 @@ pub fn run(options: Options, runtime: Runtime) -> Result<(), Box<dyn std::error:
             "Receive AirPlay Audio",
             Some(sel!(myRemoteReceiveAirPlayAudio:)),
             AIRPLAY_AUDIO,
+        );
+        controller.control_submenu(
+            &menu,
+            "Right Edge Scrolling",
+            &SCROLL_WIDTHS.map(|(tag, label, _)| (tag, label)),
         );
         controller.add_beta_menu(&menu);
         controller.add_item(

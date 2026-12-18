@@ -2,6 +2,7 @@
 
 import asyncio
 import base64
+import json
 from contextlib import contextmanager
 from pathlib import Path
 import plistlib
@@ -315,9 +316,9 @@ async def exercise_scroll_strip(client, expect):
 
     # Starting just outside the strip keeps the swipe as pointer movement,
     # even after crossing the strip's boundary.
-    touch_event(client, 1, CoordinateX=339, CoordinateY=200)
-    touch_event(client, 2, CoordinateX=359, CoordinateY=245)
-    touch_event(client, 3, CoordinateX=379, CoordinateY=270)
+    touch_event(client, 1, CoordinateX=319, CoordinateY=200)
+    touch_event(client, 2, CoordinateX=339, CoordinateY=245)
+    touch_event(client, 3, CoordinateX=359, CoordinateY=270)
 
     # Renegotiating the surface restores the standard-size strip. Missing
     # lift coordinates must not repeat the last scroll delta.
@@ -972,6 +973,76 @@ async def exercise_media(port, credentials, expect):
         client.stop()
 
 
+async def exercise_optional_controls(port, credentials, expect):
+    client = protocol(port, credentials)
+    try:
+        await client.start()
+        await start_remote(client)
+        events = RemoteEvents(client, "SupportedActions", "MediaControlStatus", "_iMC", "NowPlayingInfo")
+
+        async def snapshot(flags, captions):
+            assert (await events.expect("MediaControlStatus"))["MediaControlFlags"] == flags
+            assert (await events.expect("_iMC"))["_mcF"] == flags
+            info = plistlib.loads((await events.expect("NowPlayingInfo"))["NowPlayingInfoKey"])
+            objects = info["$objects"]
+            root = objects[info["$top"]["root"].data]
+            assert objects[root["hasValidCaptionOptions"].data] == captions
+
+        async def check_safe_start():
+            await command(client, "_interest", {"_regEvents": ["SupportedActions"]})
+            assert (await command(client, "FetchSupportedActionsEvent", {}))["_c"] == {}
+            assert (await command(client, "FetchUpNextInfoEvent", {"PaginationTokenKey": None}))["_c"] == {}
+            assert events.events.empty(), await events.events.get()
+
+        await check_safe_start()
+        await command(client, "HIDCommand", {"HIDCommand": 7, "HIDButtonState": 2})
+        expect(r"^Received button home$")
+        assert (await events.expect("SupportedActions"))["GuideSupportedKey"] is True
+        await snapshot(0x0737, True)
+        assert (await command(client, "FetchUpNextInfoEvent", {}))["_c"] == {}
+        await command(client, "MediaControlCommand", {"MediaControlCommand": 3})
+        expect(r"^Received playback Jellyfin SkipIntro$")
+        await snapshot(0x0733, True)
+
+        # A clean stop keeps preferences, but the same open player must
+        # advertise just the old controls when this socket is reused.
+        await command(client, "TVRCSessionStop", {})
+        await start_remote(client)
+        await snapshot(0x0733, False)
+        await check_safe_start()
+        await command(client, "HIDTouchStart", {"Width": 400, "Height": 500})
+        touch_event(client, 1, CoordinateX=300, CoordinateY=200)
+        touch_event(client, 2, CoordinateX=300, CoordinateY=202)
+        touch_event(client, 2, CoordinateX=285, CoordinateY=230)
+        touch_event(client, 2, CoordinateX=266, CoordinateY=210)
+        touch_event(client, 3)
+        await command(client, "FetchAttentionState", {})
+        expect(r"^Received vertical scroll \(60.0\)$")
+        expect(r"^Received vertical scroll \(-40.0\)$")
+        assert (await events.expect("SupportedActions"))["GuideSupportedKey"] is True
+        await snapshot(0x0733, True)
+    finally:
+        # Simulate an unexpected disconnect immediately after new controls.
+        client.stop()
+
+    await asyncio.sleep(0.2)
+    client = protocol(port, credentials)
+    try:
+        await client.start()
+        await start_remote(client)
+        events = RemoteEvents(client, "SupportedActions", "MediaControlStatus", "_iMC", "NowPlayingInfo")
+        await snapshot(0x0733, False)
+        await check_safe_start()
+        await command(client, "HIDCommand", {"HIDCommand": 7, "HIDButtonState": 2})
+        expect(r"^Received button home$")
+        await asyncio.sleep(1.2)
+        await command(client, "FetchCurrentNowPlayingInfoEvent", {})
+        await snapshot(0x0733, False)
+        await check_safe_start()
+    finally:
+        client.stop()
+
+
 async def discovery_probes(port_line, device):
     media, airplay = map(int, re.search(r"discovery (\d+).*AirPlay discovery (\d+)", port_line).groups())
     reader, writer = await asyncio.open_connection("127.0.0.1", media)
@@ -1113,6 +1184,13 @@ async def exercise(binary, state):
 
     with receiver(binary, state) as (port, expect):
         await exercise_media(port, credentials, expect)
+
+    (Path(state) / "remote-controls.json").write_text(json.dumps({
+        "scroll_percent": 25,
+        "jellyfin": {"guide": True, "subtitles": True, "skip_intro": True},
+    }))
+    with receiver(binary, state) as (port, expect):
+        await exercise_optional_controls(port, credentials, expect)
 
 
 async def exercise_nearby(binary, state):

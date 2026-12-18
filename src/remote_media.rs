@@ -2,23 +2,28 @@ use plist::Value as Plist;
 
 use crate::keyed_archive::{self, class, dictionary, uid};
 use crate::opack::Value;
-use crate::{PlaybackState, VideoSource};
+use crate::{JellyfinButtons, PlaybackState, VideoSource};
 
 const VOLUME: u64 = 0x0100;
 const SKIP_FORWARD: u64 = 0x0200;
 const SKIP_BACKWARD: u64 = 0x0400;
+const NEXT_TRACK: u64 = 0x0004;
 const PLAY: u64 = 0x0001;
 const PAUSE: u64 = 0x0002;
 const FAST_FORWARD: u64 = 0x0010;
 const REWIND: u64 = 0x0020;
 
-// Keep the 2.19 wire profile. Local Jellyfin actions must not trigger
-// extra status events or advertise experimental controls to iOS.
-pub(crate) fn advertised(playback: Option<PlaybackState>) -> Option<PlaybackState> {
+// Always start with 2.19's media capabilities. Only expose a selected
+// Jellyfin control if it is usable in the current foreground player.
+pub(crate) fn advertised(
+    playback: Option<PlaybackState>,
+    buttons: JellyfinButtons,
+) -> Option<PlaybackState> {
     playback.map(|mut state| {
-        state.library_available = false;
-        state.intro_available = false;
-        if state.source == VideoSource::Jellyfin {
+        let jellyfin = state.source == VideoSource::Jellyfin;
+        state.library_available &= jellyfin && buttons.guide;
+        state.intro_available &= jellyfin && buttons.skip_intro;
+        if jellyfin && !buttons.subtitles {
             state.captions = None;
         }
         state
@@ -32,6 +37,7 @@ pub(crate) fn flags(playback: Option<PlaybackState>) -> u64 {
                 | SKIP_BACKWARD
                 | FAST_FORWARD
                 | REWIND
+                | if state.intro_available { NEXT_TRACK } else { 0 }
                 | state.playing.map_or(0, |_| PLAY | PAUSE)
         })
 }
@@ -45,7 +51,6 @@ pub(crate) fn now_playing(playback: Option<PlaybackState>) -> Value {
         uid((objects.len() - 1) as u64)
     };
     let info_class = add(class("TVRCNowPlayingInfo"));
-    let playback = advertised(playback);
     let (identifier, metadata, playback_state, rate, captions, has_captions) = match playback {
         Some(state) => {
             let source = match state.source {
@@ -100,4 +105,50 @@ pub(crate) fn now_playing(playback: Option<PlaybackState>) -> Value {
             objects,
         )),
     )])
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn native_controls_are_independent_and_require_an_available_action() {
+        let player = PlaybackState {
+            source: VideoSource::Jellyfin,
+            library_available: true,
+            intro_available: true,
+            captions: Some(false),
+            playing: Some(true),
+            duration_seconds: None,
+        };
+        for mask in 0..8 {
+            let buttons = JellyfinButtons {
+                guide: mask & 1 != 0,
+                subtitles: mask & 2 != 0,
+                skip_intro: mask & 4 != 0,
+            };
+            let shown = advertised(Some(player), buttons).unwrap();
+            assert_eq!(shown.library_available, buttons.guide);
+            assert_eq!(shown.captions.is_some(), buttons.subtitles);
+            assert_eq!(
+                flags(Some(shown)),
+                if buttons.skip_intro { 0x737 } else { 0x733 }
+            );
+            let absent = PlaybackState {
+                library_available: false,
+                intro_available: false,
+                captions: None,
+                ..player
+            };
+            assert_eq!(advertised(Some(absent), buttons), Some(absent));
+            let youtube = PlaybackState {
+                source: VideoSource::YouTube,
+                ..player
+            };
+            assert_eq!(
+                advertised(Some(youtube), buttons),
+                advertised(Some(youtube), JellyfinButtons::default())
+            );
+        }
+    }
 }

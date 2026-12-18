@@ -34,7 +34,51 @@ struct Pairing {
     remotes_with_input: usize,
 }
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(default)]
+pub struct JellyfinButtons {
+    pub guide: bool,
+    pub subtitles: bool,
+    pub skip_intro: bool,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(default)]
+pub struct RemoteControls {
+    pub scroll_percent: u8,
+    pub jellyfin: JellyfinButtons,
+}
+
+impl Default for RemoteControls {
+    fn default() -> Self {
+        Self {
+            scroll_percent: if cfg!(target_os = "macos") { 20 } else { 15 },
+            jellyfin: JellyfinButtons::default(),
+        }
+    }
+}
+
+impl RemoteControls {
+    fn valid(&self) -> bool {
+        matches!(self.scroll_percent, 0 | 15 | 20 | 25)
+    }
+
+    fn load(path: &Path) -> Self {
+        fs::read(path.join("remote-controls.json"))
+            .ok()
+            .and_then(|data| serde_json::from_slice::<Self>(&data).ok())
+            .filter(Self::valid)
+            .unwrap_or_default()
+    }
+
+    pub(crate) fn in_scroll_strip(self, x: f64, width: f64) -> bool {
+        self.scroll_percent > 0
+            && (width * f64::from(100 - self.scroll_percent) / 100.0..=width).contains(&x)
+    }
+}
+
 pub struct PairingState {
+    controls: Mutex<RemoteControls>,
     path: PathBuf,
     _lock: File,
     pub(crate) signing_key: SigningKey,
@@ -98,6 +142,7 @@ pub(crate) struct Diagnostics {
     pub keyboard_version: Mutex<Option<u64>>,
     pub player: AtomicU8,
     pub native_skips: AtomicU32,
+    pub scroll_gestures: AtomicU32,
     pub back_presses: AtomicU32,
 }
 
@@ -135,6 +180,7 @@ impl PairingState {
         let mut mac: [u8; 6] = identity_hash[16..22].try_into().unwrap();
         mac[0] = (mac[0] | 2) & !1;
         Ok(Self {
+            controls: Mutex::new(RemoteControls::load(path)),
             path: path.to_owned(),
             _lock: lock,
             signing_key: SigningKey::from_bytes(&private_key),
@@ -154,6 +200,36 @@ impl PairingState {
         })
     }
 
+    pub fn controls(&self) -> RemoteControls {
+        *self.controls.lock().unwrap()
+    }
+
+    pub fn save_controls(&self, settings: RemoteControls) -> io::Result<()> {
+        if !settings.valid() {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "Invalid scroll width",
+            ));
+        }
+        // Only the Mac menu writes settings. Never block input on a file write.
+        write_private(
+            &self.path.join("remote-controls.json"),
+            &serde_json::to_vec(&settings)?,
+        )?;
+        *self.controls.lock().unwrap() = settings;
+        Ok(())
+    }
+
+    pub(crate) fn pause_buttons(&self, socket: u64, offered: JellyfinButtons) {
+        let mut controls = self.controls.lock().unwrap();
+        // Leave any intervening menu changes alone. A manual toggle or
+        // restarting the Mac receiver allows another attempt.
+        if controls.jellyfin == offered {
+            controls.jellyfin = JellyfinButtons::default();
+            self.milestone(socket, "Jellyfin buttons paused after early disconnect");
+        }
+    }
+
     pub(crate) fn milestone(&self, socket: u64, stage: &'static str) {
         let mut recent = self.diagnostics.recent.lock().unwrap();
         if recent.len() == 12 {
@@ -171,6 +247,12 @@ impl PairingState {
             counters.warm_reopens.load(Ordering::Relaxed),
             counters.read_timeouts.load(Ordering::Relaxed),
             counters.protocol_errors.load(Ordering::Relaxed)
+        );
+        let _ = write!(
+            report,
+            " · Right edge {}% · Scroll gestures {}",
+            self.controls().scroll_percent,
+            counters.scroll_gestures.load(Ordering::Relaxed)
         );
         let recent = counters.recent.lock().unwrap();
         if recent.is_empty() {
@@ -500,6 +582,38 @@ fn write_private(path: &Path, bytes: &[u8]) -> io::Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn controls_preserve_preferences_and_reject_invalid_widths() {
+        let directory = tempfile::tempdir().unwrap();
+        let state = PairingState::open(directory.path()).unwrap();
+        let mut settings = state.controls();
+        assert_eq!(settings.jellyfin, JellyfinButtons::default());
+        settings.jellyfin.guide = true;
+        for width in [0, 15, 20, 25] {
+            settings.scroll_percent = width;
+            state.save_controls(settings).unwrap();
+            let x = 4.0 * f64::from(100 - width);
+            assert!(!settings.in_scroll_strip(x - 0.01, 400.0));
+            assert_eq!(settings.in_scroll_strip(x, 400.0), width != 0);
+            assert_eq!(settings.in_scroll_strip(400.0, 400.0), width != 0);
+        }
+        assert!(state
+            .save_controls(RemoteControls {
+                scroll_percent: 101,
+                ..settings
+            })
+            .is_err());
+        assert_eq!(state.controls(), settings);
+        drop(state);
+        let state = PairingState::open(directory.path()).unwrap();
+        assert_eq!(state.controls(), settings);
+        state.pause_buttons(1, JellyfinButtons::default());
+        assert_eq!(state.controls(), settings);
+        state.pause_buttons(1, settings.jellyfin);
+        assert_eq!(state.controls().jellyfin, JellyfinButtons::default());
+        assert_eq!(state.controls().scroll_percent, 25);
+    }
 
     #[test]
     fn background_connection_status_does_not_hide_live_remote_input() {
