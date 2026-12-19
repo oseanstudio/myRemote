@@ -19,7 +19,7 @@ use crate::crypto::{hkdf_expand, CompanionCipher};
 use crate::delegate::{RemoteInput, TrackpadMode};
 use crate::error::{Error, Result};
 use crate::opack::{self, Value};
-use crate::pairing::{PairingState, Role};
+use crate::pairing::{PairingState, PointerAcceleration, Role};
 use crate::remote_keyboard::{KeyboardField, KeyboardInput, KeyboardSession};
 use crate::remote_media;
 use crate::srp::SrpServer;
@@ -115,26 +115,71 @@ enum EdgeGesture {
 }
 
 impl EdgeGesture {
-    // Compare normalized distances so rectangular touch surfaces have the
-    // same threshold. Never recapture a pointer swipe as a scroll.
+    // Decide once, after the initial wobble. Neither a sideways drift nor
+    // crossing the strip boundary can change an established gesture.
     fn resolve(self, dx: f64, dy: f64, inside: bool) -> Self {
-        if self == Self::Pointer {
+        if self != Self::Pending || dx.abs().max(dy.abs()) < EDGE_SLOP {
             return self;
         }
-        if self == Self::Pending && dx.abs().max(dy.abs()) < EDGE_SLOP {
-            return Self::Pending;
+        if inside && dy.abs() >= VERTICAL_BIAS * dx.abs() {
+            Self::Scroll
+        } else {
+            Self::Pointer
         }
-        if !inside
-            || (self == Self::Pending && dy.abs() < VERTICAL_BIAS * dx.abs())
-            || (self == Self::Scroll && dx.abs() >= EDGE_SLOP && dx.abs() > dy.abs())
-        {
-            return Self::Pointer;
+    }
+}
+
+struct Swipe {
+    acceleration: PointerAcceleration,
+    last: TapTime,
+    velocity: f64,
+}
+
+impl Swipe {
+    fn move_pointer(
+        &mut self,
+        input: &dyn RemoteInput,
+        delta: (f64, f64),
+        surface: (f64, f64),
+        time: TapTime,
+    ) {
+        let extra = self.extra_span(delta, surface, time);
+        input.move_pointer_accelerated(delta.0, delta.1, extra);
+    }
+
+    // Return extra desktop spans per raw unit. Use the phone clock so
+    // receiving several touch frames together doesn't create a speed spike.
+    fn extra_span(&mut self, delta: (f64, f64), surface: (f64, f64), time: TapTime) -> f64 {
+        let (threshold, peak, travel) = match self.acceleration {
+            PointerAcceleration::Off => return 0.0,
+            PointerAcceleration::Adaptive => (0.45, 3.2, 1.55),
+            PointerAcceleration::Fast => (0.45, 2.4, 2.0),
+        };
+        let (dx, dy) = delta;
+        let length = dx.hypot(dy);
+        let distance = (dx / surface.0).hypot(dy / surface.1);
+        let elapsed = time.elapsed_since(self.last).as_secs_f64();
+        self.last = time;
+        if length == 0.0 || elapsed > 0.3 {
+            self.velocity = 0.0;
+            return 0.0;
         }
-        Self::Scroll
+
+        // Smooth jitter over about one frame. Release the boost immediately
+        // on a slow correction and never carry it into the next contact.
+        let dt = elapsed.max(0.008);
+        let speed = distance / dt;
+        let weight = dt / (0.015 + dt);
+        self.velocity += (speed - self.velocity) * weight;
+        self.velocity = self.velocity.min(speed * 1.2);
+        let t = ((self.velocity - threshold) / (peak - threshold)).clamp(0.0, 1.0);
+        let ramp = t * t * (3.0 - 2.0 * t);
+        travel * ramp * distance / length
     }
 }
 
 struct ActiveTouch {
+    swipe: Swipe,
     origin: (f64, f64),
     last: (f64, f64),
     started: TapTime,
@@ -1991,11 +2036,17 @@ impl CompanionSession {
                 }
                 let dragging = matches!(press, Some(SelectPress::Dragging(_)));
                 let right_clicked = matches!(press, Some(SelectPress::Consumed));
+                let controls = self.pairing.controls();
                 let edge = self.mode == TrackpadMode::Mouse
                     && !dragging
                     && !right_clicked
-                    && self.pairing.controls().in_scroll_strip(x, self.touch_width);
+                    && controls.in_scroll_strip(x, self.touch_width);
                 self.touch = Some(ActiveTouch {
+                    swipe: Swipe {
+                        acceleration: controls.pointer_acceleration,
+                        last: time,
+                        velocity: 0.0,
+                    },
                     origin: point,
                     last: point,
                     started: time,
@@ -2021,13 +2072,20 @@ impl CompanionSession {
                     let gesture = edge.resolve(
                         dx,
                         dy,
-                        self.pairing.controls().in_scroll_strip(x, self.touch_width),
+                        edge == EdgeGesture::Pending
+                            && self.pairing.controls().in_scroll_strip(x, self.touch_width),
                     );
                     match gesture {
                         EdgeGesture::Pending => {} // Accumulate motion from the original point.
                         EdgeGesture::Pointer => {
                             if point != touch.last {
-                                self.input.move_pointer(x - touch.last.0, y - touch.last.1);
+                                let (dx, dy) = (x - touch.last.0, y - touch.last.1);
+                                touch.swipe.move_pointer(
+                                    self.input.as_ref(),
+                                    (dx, dy),
+                                    (self.touch_width, self.touch_height),
+                                    time,
+                                );
                             }
                         }
                         EdgeGesture::Scroll => {
@@ -2085,7 +2143,12 @@ impl CompanionSession {
                         && !touch.right_clicked
                         && (phase == TouchPhase::Moved || touch.distance >= TAP_MAX_DISTANCE)
                     {
-                        self.input.move_pointer(dx, dy);
+                        touch.swipe.move_pointer(
+                            self.input.as_ref(),
+                            (dx, dy),
+                            (self.touch_width, self.touch_height),
+                            time,
+                        );
                     }
                 }
                 if phase == TouchPhase::Moved {
@@ -2205,6 +2268,64 @@ mod tests {
     use std::sync::{mpsc as blocking, Mutex};
     use tokio::net::{TcpListener, TcpStream};
     use tokio::time::timeout;
+
+    #[test]
+    fn pointer_speed_tracks_phone_time_not_network_packet_spacing() {
+        use PointerAcceleration::{Adaptive, Fast, Off};
+        let received = Instant::now();
+        // All packets reach the Mac at once. Vary only the iPhone times.
+        let time = |ms: u64| TapTime {
+            received,
+            phone_ns: Some((1 + ms) * 1_000_000),
+        };
+        let replay = |acceleration, duration, frames, span| {
+            let mut swipe = Swipe {
+                acceleration,
+                last: time(0),
+                velocity: 0.0,
+            };
+            let dx = 700.0 / frames as f64;
+            (1..=frames)
+                .map(|i| {
+                    let extra =
+                        swipe.extra_span((dx, 0.), (1000., 1000.), time(i * duration / frames));
+                    0.8 * dx * (1. + span * extra)
+                })
+                .sum::<f64>()
+        };
+        let slow = replay(Adaptive, 2000, 100u64, 5120.);
+        let normal = replay(Adaptive, 500, 30, 5120.);
+        let fast = replay(Adaptive, 170, 10, 5120.);
+        assert!((slow - 560.).abs() < 0.01);
+        assert!(normal > slow && fast > normal);
+        assert!((4600.0..5100.0).contains(&fast));
+        assert!(replay(Adaptive, 170, 10, 1920.) < fast);
+        assert!(replay(Fast, 170, 10, 5120.) > fast);
+        assert_eq!(replay(Off, 170, 10, 5120.), 560.);
+        for samples in [1, 5, 20] {
+            assert!((replay(Adaptive, 170, samples, 5120.) / fast - 1.).abs() < 0.1);
+        }
+    }
+
+    #[test]
+    fn slow_corrections_and_pauses_drop_the_boost_without_phone_timestamps() {
+        let start = Instant::now();
+        let time = |ms| TapTime {
+            received: start + Duration::from_millis(ms),
+            phone_ns: None,
+        };
+        let mut swipe = Swipe {
+            acceleration: PointerAcceleration::Adaptive,
+            last: time(0),
+            velocity: 0.0,
+        };
+        let size = (400., 500.);
+        assert!(swipe.extra_span((-55., 0.), size, time(16)) > 0.);
+        assert_eq!(swipe.extra_span((1., 0.), size, time(32)), 0.);
+        assert!(swipe.extra_span((0., 70.), size, time(48)) > 0.);
+        assert_eq!(swipe.extra_span((0., 70.), size, time(600)), 0.);
+        assert_eq!(swipe.extra_span((0., 0.), size, time(600)), 0.);
+    }
 
     struct SlowPlayback {
         received: mpsc::UnboundedSender<&'static str>,

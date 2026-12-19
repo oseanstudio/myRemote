@@ -69,7 +69,7 @@ impl Desktop {
         })
     }
 
-    fn pointer_move(&self, dx: f64, dy: f64, dragging: bool) {
+    fn pointer_move(&self, dx: f64, dy: f64, dragging: bool, extra_span: f64) {
         let mut state = self.state.lock().unwrap();
         if state.dragging != dragging {
             return;
@@ -77,10 +77,11 @@ impl Desktop {
         let (dx, dy) = (dx * self.speed, dy * self.speed);
         #[cfg(target_os = "macos")]
         if dx != 0.0 || dy != 0.0 {
-            state.device.move_pointer(dx, dy, dragging);
+            state.device.move_pointer(dx, dy, dragging, extra_span);
         }
         #[cfg(not(target_os = "macos"))]
         {
+            let _ = extra_span;
             let x = state.remainder.0 + dx;
             let y = state.remainder.1 + dy;
             let (dx, dy) = (x.trunc() as i32, y.trunc() as i32);
@@ -109,7 +110,12 @@ impl RemoteInput for Desktop {
     }
 
     fn move_pointer(&self, dx: f64, dy: f64) {
-        self.pointer_move(dx, dy, false);
+        self.pointer_move(dx, dy, false, 0.0);
+    }
+
+    #[cfg(target_os = "macos")]
+    fn move_pointer_accelerated(&self, dx: f64, dy: f64, extra_span: f64) {
+        self.pointer_move(dx, dy, false, extra_span);
     }
 
     fn scroll_vertical(&self, delta: f64) {
@@ -154,7 +160,7 @@ impl RemoteInput for Desktop {
     }
 
     fn move_drag(&self, dx: f64, dy: f64) {
-        self.pointer_move(dx, dy, true);
+        self.pointer_move(dx, dy, true, 0.0);
     }
 
     fn end_drag(&self) {

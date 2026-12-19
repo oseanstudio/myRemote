@@ -337,11 +337,12 @@ async def exercise_scroll_strip(client, expect):
     touch_event(client, 2, CoordinateX=910, CoordinateY=515)
     touch_event(client, 2, CoordinateX=912, CoordinateY=595)
     touch_event(client, 3)
-    # Diagonal motion favors the pointer. A committed scroll stops on exit.
+    # Diagonal motion favors the pointer. A committed scroll stays locked on exit.
     touch_event(client, 1, CoordinateX=990, CoordinateY=400)
     touch_event(client, 3, CoordinateX=960, CoordinateY=438)
     touch_event(client, 1, CoordinateX=920, CoordinateY=400)
     touch_event(client, 2, CoordinateX=924, CoordinateY=440)
+    touch_event(client, 2, CoordinateX=210, CoordinateY=440)
     touch_event(client, 2, CoordinateX=724, CoordinateY=450)
     touch_event(client, 3, CoordinateX=724, CoordinateY=430)
     touch_event(client, 1, CoordinateX=980, CoordinateY=200)
@@ -355,9 +356,9 @@ async def exercise_scroll_strip(client, expect):
                      "pointer motion (20.0, 45.0)", "pointer motion (20.0, 25.0)",
                      "vertical scroll (30.0)", "pointer motion (-70.0, 15.0)",
                      "pointer motion (2.0, 80.0)", "pointer motion (-30.0, 38.0)",
-                     "vertical scroll (40.0)", "pointer motion (-200.0, 10.0)",
-                     "pointer motion (0.0, -20.0)", "vertical scroll (35.0)",
-                     "pointer motion (-74.0, -4.0)", "button right"):
+                     "vertical scroll (40.0)", "vertical scroll (10.0)",
+                     "vertical scroll (-20.0)", "vertical scroll (35.0)",
+                     "vertical scroll (-4.0)", "button right"):
         assert expect(r"^Received (.*)$")[1] == received
 
 
@@ -1198,9 +1199,10 @@ async def exercise(binary, state):
             await command(client, "_hidC", {"_hidC": 6, "_hBtS": 2})
             expect(r"^Received click$")
             await command(client, "_touchStart", {"_width": 500.0, "_height": 500.0})
-            for phase, x, y in [(1, 450, 300), (3, 444, 320), (4, 444, 320)]:
+            for phase, x, y in [(1, 450, 300), (3, 444, 320), (3, 180, 320), (4, 200, 290)]:
                 await command(client, "_hidT", {"_tPh": phase, "_cx": x, "_cy": y})
             assert expect(r"^Received (.*)$")[1] == "vertical scroll (40.0)"
+            assert expect(r"^Received (.*)$")[1] == "vertical scroll (-60.0)"
             for phase, x, y in [(1, 480, 300), (3, 430, 305), (4, 340, 300)]:
                 await command(client, "_hidT", {"_tPh": phase, "_cx": x, "_cy": y})
             assert expect(r"^Received (.*)$")[1] == "pointer motion (-50.0, 5.0)"

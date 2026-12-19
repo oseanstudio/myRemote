@@ -3,6 +3,7 @@ use std::io;
 use std::path::PathBuf;
 use std::time::{Duration, Instant};
 
+use myremote::PointerAcceleration;
 use objc2::rc::{autoreleasepool, Retained};
 use objc2::runtime::{ProtocolObject, Sel};
 use objc2::{define_class, msg_send, sel, DefinedClass, MainThreadMarker, MainThreadOnly};
@@ -56,6 +57,11 @@ const SCROLL_OFF: isize = 29;
 const SCROLL_NARROW: isize = 30;
 const SCROLL_STANDARD: isize = 31;
 const SCROLL_WIDE: isize = 32;
+const ACCELERATION_LEVELS: [(isize, &str, PointerAcceleration); 3] = [
+    (33, "Off", PointerAcceleration::Off),
+    (34, "Adaptive", PointerAcceleration::Adaptive),
+    (35, "Fast", PointerAcceleration::Fast),
+];
 const SCROLL_WIDTHS: [(isize, &str, u8); 4] = [
     (SCROLL_OFF, "Off", 0),
     (SCROLL_NARROW, "Narrow (15%)", 15),
@@ -319,10 +325,13 @@ define_class!(
                     *buttons = myremote::JellyfinButtons { guide: false, subtitles: enable, skip_intro: enable };
                 }
                 tag => {
-                    let Some((_, _, percent)) = SCROLL_WIDTHS.iter().find(|entry| entry.0 == tag) else {
+                    if let Some((_, _, percent)) = SCROLL_WIDTHS.iter().find(|entry| entry.0 == tag) {
+                        settings.scroll_percent = *percent;
+                    } else if let Some((_, _, level)) = ACCELERATION_LEVELS.iter().find(|entry| entry.0 == tag) {
+                        settings.pointer_acceleration = *level;
+                    } else {
                         return;
-                    };
-                    settings.scroll_percent = *percent;
+                    }
                 }
             }
             if let Err(error) = state.save_controls(settings) {
@@ -920,6 +929,10 @@ impl MenuController {
             (JELLYFIN_INTRO, buttons.skip_intro),
         ]
         .into_iter()
+        .chain(
+            ACCELERATION_LEVELS
+                .map(|(tag, _, level)| (tag, level == controls.pointer_acceleration)),
+        )
         .chain(SCROLL_WIDTHS.map(|(tag, _, width)| (tag, width == controls.scroll_percent)))
         {
             if let Some(item) = menu.itemWithTag(tag) {
@@ -1052,6 +1065,11 @@ pub fn run(options: Options, runtime: Runtime) -> Result<(), Box<dyn std::error:
             "Receive AirPlay Audio",
             Some(sel!(myRemoteReceiveAirPlayAudio:)),
             AIRPLAY_AUDIO,
+        );
+        controller.control_submenu(
+            &menu,
+            "Pointer Acceleration",
+            &ACCELERATION_LEVELS.map(|(tag, label, _)| (tag, label)),
         );
         controller.control_submenu(
             &menu,

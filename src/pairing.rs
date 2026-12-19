@@ -46,8 +46,16 @@ pub struct JellyfinButtons {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub enum PointerAcceleration {
+    Off,
+    Adaptive,
+    Fast,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 #[serde(default)]
 pub struct RemoteControls {
+    pub pointer_acceleration: PointerAcceleration,
     pub scroll_percent: u8,
     pub jellyfin: JellyfinButtons,
 }
@@ -55,6 +63,11 @@ pub struct RemoteControls {
 impl Default for RemoteControls {
     fn default() -> Self {
         Self {
+            pointer_acceleration: if cfg!(target_os = "macos") {
+                PointerAcceleration::Adaptive
+            } else {
+                PointerAcceleration::Off
+            },
             scroll_percent: if cfg!(target_os = "macos") { 20 } else { 15 },
             jellyfin: JellyfinButtons::default(),
         }
@@ -594,6 +607,10 @@ mod tests {
         .unwrap();
         assert_eq!(settings.scroll_percent, 25);
         assert!(!settings.jellyfin.guide);
+        assert_eq!(
+            settings.pointer_acceleration,
+            RemoteControls::default().pointer_acceleration
+        );
         assert!(settings.jellyfin.subtitles && settings.jellyfin.skip_intro);
     }
 
@@ -604,6 +621,7 @@ mod tests {
         let mut settings = state.controls();
         assert_eq!(settings.jellyfin, JellyfinButtons::default());
         settings.jellyfin.guide = true;
+        settings.pointer_acceleration = PointerAcceleration::Fast;
         for width in [0, 15, 20, 25] {
             settings.scroll_percent = width;
             state.save_controls(settings).unwrap();

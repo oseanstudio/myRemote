@@ -38,6 +38,28 @@ impl DisplayBounds {
             && (self.origin.y..self.origin.y + self.size.y).contains(&point.y)
     }
 
+    // Clip the swipe segment to the display on both axes. An overshoot
+    // may have crossed several displays before landing outside the desktop.
+    fn exit_fraction(self, start: Point, end: Point) -> Option<f64> {
+        let (mut enter, mut exit) = (0.0_f64, 1.0_f64);
+        for (a, b, origin, size) in [
+            (start.x, end.x, self.origin.x, self.size.x),
+            (start.y, end.y, self.origin.y, self.size.y),
+        ] {
+            if a == b {
+                if !(origin..origin + size).contains(&a) {
+                    return None;
+                }
+                continue;
+            }
+            let lo = (origin - a) / (b - a);
+            let hi = (origin + size - a) / (b - a);
+            enter = enter.max(lo.min(hi));
+            exit = exit.min(lo.max(hi));
+        }
+        (exit > enter).then_some(exit)
+    }
+
     fn clamp(self, point: Point) -> Point {
         Point {
             x: point
@@ -147,6 +169,7 @@ pub struct Desktop {
     drag_number: Option<i64>,
     pointer: Option<(Instant, Point)>,
     displays: Vec<DisplayBounds>,
+    span: f64,
     displays_checked: Option<Instant>,
 }
 
@@ -399,6 +422,7 @@ impl Desktop {
             drag_number: None,
             pointer: None,
             displays: Vec::new(),
+            span: 0.0,
             displays_checked: None,
         })
     }
@@ -491,7 +515,7 @@ impl Desktop {
         }
     }
 
-    pub fn move_pointer(&mut self, dx: f64, dy: f64, dragging: bool) {
+    pub fn move_pointer(&mut self, dx: f64, dy: f64, dragging: bool, extra_span: f64) {
         let point = match self.recent_pointer() {
             Some(point) => point,
             None => {
@@ -508,17 +532,19 @@ impl Desktop {
                     .is_none_or(|checked| checked.elapsed() >= Duration::from_secs(1))
                 {
                     self.displays = active_displays();
+                    self.span = desktop_span(&self.displays);
                     self.displays_checked = Some(Instant::now());
                 }
                 point
             }
         };
+        let gain = 1.0 + extra_span * self.span;
         let next = desktop_destination(
             &self.displays,
             point,
             Point {
-                x: point.x + dx,
-                y: point.y + dy,
+                x: point.x + dx * gain,
+                y: point.y + dy * gain,
             },
         );
         if next != point {
@@ -654,6 +680,23 @@ fn active_displays() -> Vec<DisplayBounds> {
         .collect()
 }
 
+fn desktop_span(displays: &[DisplayBounds]) -> f64 {
+    // Quartz measures the desktop in logical points. A bounding box counts
+    // mirrored displays once and includes monitors left of or above primary.
+    let Some(first) = displays.first() else {
+        return 0.0;
+    };
+    let mut min = first.origin;
+    let mut max = first.origin;
+    for display in displays {
+        min.x = min.x.min(display.origin.x);
+        min.y = min.y.min(display.origin.y);
+        max.x = max.x.max(display.origin.x + display.size.x);
+        max.y = max.y.max(display.origin.y + display.size.y);
+    }
+    (max.x - min.x).max(max.y - min.y).min(8192.0)
+}
+
 fn desktop_destination(displays: &[DisplayBounds], current: Point, next: Point) -> Point {
     if displays.iter().any(|display| display.contains(next)) {
         return next;
@@ -662,7 +705,10 @@ fn desktop_destination(displays: &[DisplayBounds], current: Point, next: Point) 
     // take several movements in the opposite direction to leave a screen edge.
     displays
         .iter()
-        .find(|display| display.contains(current))
+        .filter_map(|d| d.exit_fraction(current, next).map(|t| (t, d)))
+        .max_by(|a, b| a.0.total_cmp(&b.0))
+        .map(|(_, display)| display)
+        .or_else(|| displays.iter().find(|d| d.contains(current)))
         .map_or(next, |display| display.clamp(next))
 }
 
@@ -786,6 +832,50 @@ mod tests {
             events.push(String::from_utf16(units).unwrap());
         });
         assert_eq!(events, ["e\u{301}", " ", "👩‍💻", "\n"]);
+    }
+
+    #[test]
+    fn fast_swipes_use_the_full_desktop_and_stop_on_the_last_display_crossed() {
+        let screen = |x, y, width, height| DisplayBounds {
+            origin: Point { x, y },
+            size: Point {
+                x: width,
+                y: height,
+            },
+        };
+        let main = screen(0., 0., 1920., 1080.);
+        let left = screen(-3440., 200., 3440., 1440.);
+        let top = screen(0., -2160., 3840., 2160.);
+        let current = Point { x: 300., y: 500. };
+        assert_eq!(super::desktop_span(&[main, main]), 1920.);
+        assert_eq!(super::desktop_span(&[main, left]), 5360.);
+        assert_eq!(super::desktop_span(&[main, top]), 3840.);
+        let displays = [main, top, left];
+        let swipe = |x, y| desktop_destination(&displays, current, Point { x, y });
+        assert_eq!(swipe(-9000., 500.), Point { x: -3440., y: 500. });
+        assert_eq!(swipe(300., -5000.), Point { x: 300., y: -2160. });
+        assert_eq!(swipe(5000., 500.), Point { x: 1919., y: 500. });
+        // The horizontal swipe passes above the offset left display.
+        assert_eq!(
+            desktop_destination(
+                &displays,
+                Point { x: 300., y: 100. },
+                Point { x: -9000., y: 100. }
+            ),
+            Point { x: 0., y: 100. }
+        );
+        assert_eq!(
+            desktop_destination(
+                &displays,
+                Point { x: -3440., y: 500. },
+                Point {
+                    x: -3439.5,
+                    y: 500.
+                }
+            )
+            .x,
+            -3439.5
+        );
     }
 
     #[test]

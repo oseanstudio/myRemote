@@ -35,6 +35,11 @@ pub enum PlaybackAction {
 pub trait RemoteInput: Send + Sync + 'static {
     fn button(&self, name: &str);
     fn move_pointer(&self, dx: f64, dy: f64);
+    /// The additional distance per pointer unit, expressed as a fraction
+    /// of the desktop span. Backends without display geometry use raw motion.
+    fn move_pointer_accelerated(&self, dx: f64, dy: f64, _extra_span: f64) {
+        self.move_pointer(dx, dy);
+    }
     /// Scroll vertically from a touch delta scaled to a 1000-unit surface.
     /// A positive delta scrolls toward the top of the page.
     fn scroll_vertical(&self, _delta: f64) {}

@@ -17,7 +17,7 @@ mod tlv;
 
 pub use delegate::{PlaybackAction, PlaybackState, RemoteInput, TrackpadMode, VideoSource};
 pub use error::{Error, Result};
-pub use pairing::{JellyfinButtons, PairingState, RemoteControls};
+pub use pairing::{JellyfinButtons, PairingState, PointerAcceleration, RemoteControls};
 pub use server::{detect_local_ip, DiscoveryRecord, Receiver, TAILNET_PORTS};
 #[cfg(target_os = "macos")]
 pub use server::{PeerTarget, PendingConnections, MAX_CONNECTIONS, PEER_AIRPLAY_SERVICE};
