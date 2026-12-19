@@ -152,7 +152,9 @@ impl Swipe {
     fn extra_span(&mut self, delta: (f64, f64), surface: (f64, f64), time: TapTime) -> f64 {
         let (threshold, peak, travel) = match self.acceleration {
             PointerAcceleration::Off => return 0.0,
-            PointerAcceleration::Adaptive => (0.45, 3.2, 1.55),
+            // Keep ordinary motion near 1:1. Start boosting at roughly one
+            // touch surface per second and reserve full gain for a flick.
+            PointerAcceleration::Adaptive => (0.95, 3.8, 0.46),
             PointerAcceleration::Fast => (0.45, 2.4, 2.0),
         };
         let (dx, dy) = delta;
@@ -2297,10 +2299,14 @@ mod tests {
         let normal = replay(Adaptive, 500, 30, 5120.);
         let fast = replay(Adaptive, 170, 10, 5120.);
         assert!((slow - 560.).abs() < 0.01);
-        assert!(normal > slow && fast > normal);
-        assert!((4600.0..5100.0).contains(&fast));
+        // A deliberate slow sweep should still have the same sensitivity
+        // on a wide desktop. Even a flick should cover well under half of it.
+        assert!((replay(Adaptive, 800, 40, 5120.) - slow).abs() < 0.01);
+        assert!((600.0..700.0).contains(&normal));
+        assert!((1700.0..1900.0).contains(&fast));
+        assert!(replay(Adaptive, 100, 6, 5120.) < 1900.0);
         assert!(replay(Adaptive, 170, 10, 1920.) < fast);
-        assert!(replay(Fast, 170, 10, 5120.) > fast);
+        assert!(replay(Fast, 170, 10, 5120.) > 5120.);
         assert_eq!(replay(Off, 170, 10, 5120.), 560.);
         for samples in [1, 5, 20] {
             assert!((replay(Adaptive, 170, samples, 5120.) / fast - 1.).abs() < 0.1);
