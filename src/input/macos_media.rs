@@ -230,7 +230,7 @@ impl BrowserVideo {
                 }
             }
             if subtitles && !has_dom_class(element, &["hide"]) {
-                state.captions = flag(element, c"AXPressed")
+                state.captions = subtitle_toggle_state(element)
                     .or_else(|| previous.and_then(|p| p.captions))
                     .or(Some(false));
             }
@@ -318,7 +318,7 @@ pub(super) fn playback_action(
                 if source == VideoSource::Jellyfin =>
             {
                 cached.state.captions =
-                    Some(video.change_subtitles(action, cached.state.captions?)?);
+                    Some(video.change_subtitles(action, cached.state.captions.unwrap_or(false))?);
                 return Some(cached);
             }
             PlaybackAction::SkipForward => 37,  // L
@@ -406,6 +406,17 @@ fn subtitle_button(element: &OwnedCf) -> bool {
         && !has_dom_class(element, &["hide"])
 }
 
+// Jellyfin's ordinary Subtitles button opens a menu. Some browsers expose
+// AXPressed=false even on a plain push button. Only trust a real toggle here.
+fn subtitle_toggle_state(button: &OwnedCf) -> Option<bool> {
+    let role = button.attribute(c"AXRole").ok()?;
+    if role.is(c"AXToggleButton") || role.is(c"AXCheckBox") {
+        flag(button, c"AXPressed").or_else(|| flag(button, c"AXValue"))
+    } else {
+        None
+    }
+}
+
 // Jellyfin marks the selected row with an aria-hidden icon. Prefer any actual
 // selection state, then the secondary-track option, then this document's last
 // successful change. "Off" is immediately followed by the first primary track.
@@ -437,6 +448,11 @@ impl BrowserVideo {
     }
 
     fn change_subtitles(&self, action: PlaybackAction, previous: bool) -> Option<bool> {
+        // A previous tap or the user may already have opened the sheet.
+        if let Some((row, enabled)) = subtitle_row(&self.page, action, previous) {
+            self.press(&row)?;
+            return Some(enabled);
+        }
         let find_button = || {
             find_element(retain(&self.page), |e| {
                 enabled_button(e) && subtitle_button(e)
@@ -455,10 +471,16 @@ impl BrowserVideo {
             {
                 return None;
             }
-            std::thread::sleep(Duration::from_millis(100));
-            find_button()
+            let deadline = Instant::now() + Duration::from_millis(700);
+            while self.app.isActive() && Instant::now() < deadline {
+                std::thread::sleep(Duration::from_millis(35));
+                if let Some(button) = find_button() {
+                    return Some(button);
+                }
+            }
+            None
         })?;
-        if let Some(enabled) = flag(&button, c"AXPressed") {
+        if let Some(enabled) = subtitle_toggle_state(&button) {
             if action == PlaybackAction::SetCaptions(enabled) {
                 return Some(enabled);
             }
@@ -466,7 +488,7 @@ impl BrowserVideo {
             return Some(!enabled);
         }
         self.press(&button)?;
-        let deadline = Instant::now() + Duration::from_millis(600);
+        let deadline = Instant::now() + Duration::from_millis(1000);
         while Instant::now() < deadline && self.app.isActive() {
             std::thread::sleep(Duration::from_millis(35));
             if let Some((row, enabled)) = subtitle_row(&self.page, action, previous) {
@@ -479,52 +501,71 @@ impl BrowserVideo {
 }
 
 fn subtitle_row(page: &OwnedCf, action: PlaybackAction, previous: bool) -> Option<(OwnedCf, bool)> {
-    let heading = find_element(retain(page), |e| {
+    // Gecko can omit the dialog role and DOM classes. Anchor the search on
+    // the heading, then require the primary Off and track rows in its group.
+    let mut sheet = find_element(retain(page), |e| {
         (e.attribute(c"AXRole").is_ok_and(|r| r.is(c"AXHeading"))
             || has_dom_class(e, &["actionSheetTitle"]))
             && flag(e, c"AXHidden") != Some(true)
             && (labelled(e, "Subtitles")
                 || find_element(retain(e), |n| labelled(n, "Subtitles")).is_some())
     })?;
-    let mut sheet = heading;
     for _ in 0..8 {
         sheet = sheet.attribute(c"AXParent").ok()?;
         if is_web_area(&sheet) {
             return None;
         }
-        if !has_dom_class(&sheet, &["actionSheetContent", "actionSheet"])
-            && !sheet
+        let dialog = has_dom_class(&sheet, &["actionSheetContent", "actionSheet"])
+            || sheet
                 .attribute(c"AXSubrole")
                 .is_ok_and(|r| r.is(c"AXDialog"))
-            && !sheet.attribute(c"AXRole").is_ok_and(|r| r.is(c"AXDialog"))
-        {
+            || sheet.attribute(c"AXRole").is_ok_and(|r| r.is(c"AXDialog"));
+        if !dialog && !sheet.attribute(c"AXRole").is_ok_and(|r| r.is(c"AXGroup")) {
             continue;
         }
         let mut secondary = false;
         let mut off = None;
-        let track = find_element(sheet, |e| {
+        let track = find_element(retain(&sheet), |e| {
             if !enabled_button(e) {
                 return false;
             }
-            if labelled(e, "Secondary Subtitles") {
-                secondary = true;
-                return false;
+            let name = button_text(e);
+            match name.trim().to_ascii_lowercase().as_str() {
+                "secondary subtitles" => secondary = true,
+                "off" => off = Some(retain(e)),
+                "" | "back" | "cancel" | "close" | "subtitles" => {}
+                _ => return off.is_some(),
             }
-            if labelled(e, "Off") {
-                off = Some(retain(e));
-                return false;
-            }
-            off.is_some()
-                && !["Back", "Cancel", "Close"]
-                    .iter()
-                    .any(|name| labelled(e, name))
-        })?;
-        let off = off?;
-        let selected = flag(&off, c"AXSelected").or_else(|| flag(&off, c"AXPressed"));
-        let enable = subtitle_choice(action, previous, selected, secondary);
-        return Some((if enable { track } else { off }, enable));
+            false
+        });
+        if let (Some(off), Some(track)) = (off, track) {
+            let selected = flag(&off, c"AXSelected").or_else(|| subtitle_toggle_state(&off));
+            let enable = subtitle_choice(action, previous, selected, secondary);
+            return Some((if enable { track } else { off }, enable));
+        }
+        if dialog {
+            break;
+        }
     }
     None
+}
+
+// In some browser AX trees the button is unnamed and its accessible text
+// belongs to a nested AXStaticText, including Jellyfin's Off row.
+fn button_text(button: &OwnedCf) -> String {
+    let mut name = String::new();
+    find_element(retain(button), |node| {
+        if let Some(text) = [c"AXTitle", c"AXDescription", c"AXValue", c"AXHelp"]
+            .into_iter()
+            .filter_map(|key| attribute_text(node, key))
+            .find(|s| !s.trim().is_empty())
+        {
+            name = text;
+            return true;
+        }
+        false
+    });
+    name
 }
 
 fn video_source(url: &str, jellyfin_title: bool) -> Option<VideoSource> {

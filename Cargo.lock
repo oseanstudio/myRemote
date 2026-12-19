@@ -1015,7 +1015,7 @@ dependencies = [
 
 [[package]]
 name = "myremote"
-version = "2.21.0"
+version = "2.21.1"
 dependencies = [
  "block2",
  "chacha20poly1305",

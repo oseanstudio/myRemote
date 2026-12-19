@@ -11,8 +11,6 @@ const KEYS: &[(&str, KeyCode)] = &[
     ("select", KeyCode::KEY_ENTER),
     ("menu", KeyCode::KEY_ESC),
     ("home", KeyCode::KEY_HOME),
-    ("channel_up", KeyCode::KEY_PAGEUP),
-    ("channel_down", KeyCode::KEY_PAGEDOWN),
     ("guide", KeyCode::KEY_TAB),
     ("play_pause", KeyCode::KEY_PLAYPAUSE),
     ("volume_up", KeyCode::KEY_VOLUMEUP),

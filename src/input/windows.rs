@@ -25,8 +25,6 @@ impl Desktop {
             "select" => VK_RETURN,
             "menu" => VK_ESCAPE,
             "home" => VK_HOME,
-            "channel_up" => VK_PRIOR,
-            "channel_down" => VK_NEXT,
             "guide" => VK_TAB,
             "play_pause" => VK_MEDIA_PLAY_PAUSE,
             "volume_up" => VK_VOLUME_UP,

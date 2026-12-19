@@ -310,8 +310,8 @@ async def exercise_scroll_strip(client, expect):
     touch_event(client, 1, CoordinateX=360, CoordinateY=250)
     # Resting a finger in the strip must not start a right-click or drag.
     await asyncio.sleep(0.55)
-    touch_event(client, 2, CoordinateX=320, CoordinateY=225)
-    touch_event(client, 3, CoordinateX=200, CoordinateY=200)
+    touch_event(client, 2, CoordinateX=356, CoordinateY=225)
+    touch_event(client, 3, CoordinateX=357, CoordinateY=200)
     await command(client, "HIDCommand", {"HIDCommand": 6, "HIDButtonState": 2})
 
     # Starting just outside the strip keeps the swipe as pointer movement,
@@ -324,16 +324,40 @@ async def exercise_scroll_strip(client, expect):
     # lift coordinates must not repeat the last scroll delta.
     await command(client, "HIDTouchStart", {"Width": 1000, "Height": 1000, "TouchFlags": 0})
     touch_event(client, 1, CoordinateX=870, CoordinateY=500)
-    touch_event(client, 2, CoordinateX=910, CoordinateY=530)
+    touch_event(client, 2, CoordinateX=877, CoordinateY=530)
     touch_event(client, 3)
     touch_event(client, 1, CoordinateX=900, CoordinateY=500)
     touch_event(client, 4)
     touch_event(client, 2, CoordinateX=910, CoordinateY=550)
+
+    # An initial wobble, a leftward swipe, then vertical motion back inside
+    # the strip must move the mouse, with no lost distance or click on lift.
+    touch_event(client, 1, CoordinateX=980, CoordinateY=500)
+    touch_event(client, 2, CoordinateX=979, CoordinateY=508)
+    touch_event(client, 2, CoordinateX=910, CoordinateY=515)
+    touch_event(client, 2, CoordinateX=912, CoordinateY=595)
+    touch_event(client, 3)
+    # Diagonal motion favors the pointer. A committed scroll stops on exit.
+    touch_event(client, 1, CoordinateX=990, CoordinateY=400)
+    touch_event(client, 3, CoordinateX=960, CoordinateY=438)
+    touch_event(client, 1, CoordinateX=920, CoordinateY=400)
+    touch_event(client, 2, CoordinateX=924, CoordinateY=440)
+    touch_event(client, 2, CoordinateX=724, CoordinateY=450)
+    touch_event(client, 3, CoordinateX=724, CoordinateY=430)
+    touch_event(client, 1, CoordinateX=980, CoordinateY=200)
+    touch_event(client, 2, CoordinateX=979, CoordinateY=235)
+    touch_event(client, 3, CoordinateX=905, CoordinateY=231)
+    for hid in [15, 16]:
+        await command(client, "HIDCommand", {"HIDCommand": hid, "HIDButtonState": 2})
     await command(client, "HIDCommand", {"HIDCommand": 4, "HIDButtonState": 2})
 
     for received in ("vertical scroll (-50.0)", "vertical scroll (-50.0)",
                      "pointer motion (20.0, 45.0)", "pointer motion (20.0, 25.0)",
-                     "vertical scroll (30.0)", "button right"):
+                     "vertical scroll (30.0)", "pointer motion (-70.0, 15.0)",
+                     "pointer motion (2.0, 80.0)", "pointer motion (-30.0, 38.0)",
+                     "vertical scroll (40.0)", "pointer motion (-200.0, 10.0)",
+                     "pointer motion (0.0, -20.0)", "vertical scroll (35.0)",
+                     "pointer motion (-74.0, -4.0)", "button right"):
         assert expect(r"^Received (.*)$")[1] == received
 
 
@@ -980,13 +1004,15 @@ async def exercise_optional_controls(port, credentials, expect):
         await start_remote(client)
         events = RemoteEvents(client, "SupportedActions", "MediaControlStatus", "_iMC", "NowPlayingInfo")
 
-        async def snapshot(flags, captions):
+        async def snapshot(flags, captions, enabled=False):
             assert (await events.expect("MediaControlStatus"))["MediaControlFlags"] == flags
             assert (await events.expect("_iMC"))["_mcF"] == flags
             info = plistlib.loads((await events.expect("NowPlayingInfo"))["NowPlayingInfoKey"])
             objects = info["$objects"]
             root = objects[info["$top"]["root"].data]
             assert objects[root["hasValidCaptionOptions"].data] == captions
+            if captions:
+                assert objects[root["captionsEnabled"].data] is enabled
 
         async def check_safe_start():
             await command(client, "_interest", {"_regEvents": ["SupportedActions"]})
@@ -998,6 +1024,14 @@ async def exercise_optional_controls(port, credentials, expect):
         await command(client, "HIDCommand", {"HIDCommand": 7, "HIDButtonState": 2})
         expect(r"^Received button home$")
         assert (await events.expect("SupportedActions"))["GuideSupportedKey"] is True
+        await snapshot(0x0737, True)
+        await command(client, "ToggleCaptions", {"CaptionsEnabled": True})
+        assert expect(r"^Received (.*)$")[1] == "playback Jellyfin SetCaptions(true)"
+        await snapshot(0x0737, True, True)
+        await command(client, "ToggleCaptions", {"CaptionsEnabled": True})
+        assert expect(r"^Received (.*)$")[1] == "playback Jellyfin SetCaptions(true)"
+        await command(client, "MediaControlCommand", {"MediaControlCommand": 13, "MediaCaptionSetting": 4})
+        assert expect(r"^Received (.*)$")[1] == "playback Jellyfin ToggleCaptions"
         await snapshot(0x0737, True)
         assert (await command(client, "FetchUpNextInfoEvent", {}))["_c"] == {}
         await command(client, "MediaControlCommand", {"MediaControlCommand": 3})
@@ -1013,8 +1047,8 @@ async def exercise_optional_controls(port, credentials, expect):
         await command(client, "HIDTouchStart", {"Width": 400, "Height": 500})
         touch_event(client, 1, CoordinateX=300, CoordinateY=200)
         touch_event(client, 2, CoordinateX=300, CoordinateY=202)
-        touch_event(client, 2, CoordinateX=285, CoordinateY=230)
-        touch_event(client, 2, CoordinateX=266, CoordinateY=210)
+        touch_event(client, 2, CoordinateX=302, CoordinateY=230)
+        touch_event(client, 2, CoordinateX=300, CoordinateY=210)
         touch_event(client, 3)
         await command(client, "FetchAttentionState", {})
         expect(r"^Received vertical scroll \(60.0\)$")
@@ -1164,9 +1198,13 @@ async def exercise(binary, state):
             await command(client, "_hidC", {"_hidC": 6, "_hBtS": 2})
             expect(r"^Received click$")
             await command(client, "_touchStart", {"_width": 500.0, "_height": 500.0})
-            for phase, x, y in [(1, 450, 300), (3, 440, 320), (4, 440, 320)]:
+            for phase, x, y in [(1, 450, 300), (3, 444, 320), (4, 444, 320)]:
                 await command(client, "_hidT", {"_tPh": phase, "_cx": x, "_cy": y})
             assert expect(r"^Received (.*)$")[1] == "vertical scroll (40.0)"
+            for phase, x, y in [(1, 480, 300), (3, 430, 305), (4, 340, 300)]:
+                await command(client, "_hidT", {"_tPh": phase, "_cx": x, "_cy": y})
+            assert expect(r"^Received (.*)$")[1] == "pointer motion (-50.0, 5.0)"
+            assert expect(r"^Received (.*)$")[1] == "pointer motion (-90.0, -5.0)"
         finally:
             client.stop()
 
@@ -1187,7 +1225,7 @@ async def exercise(binary, state):
 
     (Path(state) / "remote-controls.json").write_text(json.dumps({
         "scroll_percent": 25,
-        "jellyfin": {"guide": True, "subtitles": True, "skip_intro": True},
+        "jellyfin": {"guide_layout": True, "subtitles": True, "skip_intro": True},
     }))
     with receiver(binary, state) as (port, expect):
         await exercise_optional_controls(port, credentials, expect)

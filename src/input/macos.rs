@@ -478,8 +478,6 @@ impl Desktop {
             "select" => 36,
             "menu" => 53,
             "home" => 115,
-            "channel_up" => 116,
-            "channel_down" => 121,
             "guide" => 48,
             "volume_up" => return media_key(0),
             "volume_down" => return media_key(1),

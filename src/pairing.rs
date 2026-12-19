@@ -37,6 +37,9 @@ struct Pairing {
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 #[serde(default)]
 pub struct JellyfinButtons {
+    // Guide can bring the channel rocker with it. Require a fresh opt-in
+    // even if 2.21.0's "Enable All" saved guide=true.
+    #[serde(rename = "guide_layout")]
     pub guide: bool,
     pub subtitles: bool,
     pub skip_intro: bool,
@@ -582,6 +585,17 @@ fn write_private(path: &Path, bytes: &[u8]) -> io::Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn upgrading_keeps_player_buttons_but_requires_opt_in_for_the_guide_layout() {
+        let settings: RemoteControls = serde_json::from_str(
+            r#"{"scroll_percent":25,"jellyfin":{"guide":true,"subtitles":true,"skip_intro":true}}"#,
+        )
+        .unwrap();
+        assert_eq!(settings.scroll_percent, 25);
+        assert!(!settings.jellyfin.guide);
+        assert!(settings.jellyfin.subtitles && settings.jellyfin.skip_intro);
+    }
 
     #[test]
     fn controls_preserve_preferences_and_reject_invalid_widths() {

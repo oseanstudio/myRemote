@@ -30,7 +30,8 @@ pub const DEVICE_MODEL: &str = "AppleTV14,1";
 pub(crate) const SOURCE_VERSION: &str = "715.2";
 const REMOTE_SERVICE: &str = "com.apple.tvremoteservices";
 const DEFAULT_TOUCH_SIZE: f64 = 1000.0;
-const SCROLL_SLOP: f64 = 6.0; // normalized touch units
+const EDGE_SLOP: f64 = 12.0; // normalized touch units
+const VERTICAL_BIAS: f64 = 1.6;
 const BUTTON_DISCONNECT_WINDOW: Duration = Duration::from_secs(5);
 const SWIPE_MIN_DISTANCE: f64 = 150.0; // touchpad units; the surface is 1000x1000
 const TAP_MAX_DISTANCE: f64 = 60.0; // below this a touch sequence counts as a tap
@@ -45,6 +46,32 @@ struct PendingVerification {
     shared: [u8; 32],
     client_public: [u8; 32],
     server_public: [u8; 32],
+}
+
+// A direct ToggleCaptions request can carry a desired state, while
+// MediaControlCommand uses an enum. Repeated explicit requests are idempotent.
+fn caption_action(content: &Value) -> Option<PlaybackAction> {
+    if let Some(value) = content.get("CaptionsEnabled") {
+        return match value {
+            Value::Bool(enabled) => Some(PlaybackAction::SetCaptions(*enabled)),
+            _ => value
+                .as_int()
+                .filter(|n| *n <= 1)
+                .map(|n| PlaybackAction::SetCaptions(n != 0)),
+        };
+    }
+    let setting = content
+        .get("MediaCaptionSetting")
+        .or_else(|| content.get("_cse"))?;
+    if let Value::Bool(enabled) = setting {
+        return Some(PlaybackAction::SetCaptions(*enabled));
+    }
+    match setting.as_int()? {
+        2 => Some(PlaybackAction::SetCaptions(true)),
+        3 => Some(PlaybackAction::SetCaptions(false)),
+        4 => Some(PlaybackAction::ToggleCaptions),
+        _ => None,
+    }
 }
 
 fn hid_command_name(command: u64) -> Option<&'static str> {
@@ -63,8 +90,6 @@ fn hid_command_name(command: u64) -> Option<&'static str> {
         12 => "sleep",
         13 => "wake",
         14 => "play_pause",
-        15 => "channel_up",
-        16 => "channel_down",
         17 => "guide",
         // iOS 26/27 repurposes the old PageUp/PageDown wire codes for the
         // Control Center remote's Mute and Power buttons.
@@ -82,6 +107,33 @@ enum TouchPhase {
     Cancelled,
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum EdgeGesture {
+    Pending,
+    Scroll,
+    Pointer,
+}
+
+impl EdgeGesture {
+    // Compare normalized distances so rectangular touch surfaces have the
+    // same threshold. Never recapture a pointer swipe as a scroll.
+    fn resolve(self, dx: f64, dy: f64, inside: bool) -> Self {
+        if self == Self::Pointer {
+            return self;
+        }
+        if self == Self::Pending && dx.abs().max(dy.abs()) < EDGE_SLOP {
+            return Self::Pending;
+        }
+        if !inside
+            || (self == Self::Pending && dy.abs() < VERTICAL_BIAS * dx.abs())
+            || (self == Self::Scroll && dx.abs() >= EDGE_SLOP && dx.abs() > dy.abs())
+        {
+            return Self::Pointer;
+        }
+        Self::Scroll
+    }
+}
+
 struct ActiveTouch {
     origin: (f64, f64),
     last: (f64, f64),
@@ -92,7 +144,7 @@ struct ActiveTouch {
     drag_attempted: bool,
     dragging: bool,
     right_clicked: bool,
-    scrolling: bool,
+    edge: Option<EdgeGesture>,
 }
 
 impl ActiveTouch {
@@ -178,7 +230,7 @@ struct MediaCommands {
 }
 
 impl MediaCommands {
-    fn start(input: Arc<dyn RemoteInput>) -> Self {
+    fn start(input: Arc<dyn RemoteInput>, pairing: Weak<PairingState>, socket: u64) -> Self {
         let (sender, mut receiver) = mpsc::channel::<QueuedMediaCommand>(16);
         let worker = tokio::spawn(async move {
             // A browser can stall in Accessibility calls. Run these in order
@@ -186,6 +238,7 @@ impl MediaCommands {
             let mut work = JoinSet::new();
             while let Some(command) = receiver.recv().await {
                 let input = input.clone();
+                let pairing = pairing.clone();
                 work.spawn_blocking(move || {
                     if Instant::now() >= command.expires
                         || command.seek.is_some_and(|hold| hold.strong_count() == 0)
@@ -195,7 +248,22 @@ impl MediaCommands {
                     match command.command {
                         MediaCommand::Button(button) => input.button(button),
                         MediaCommand::Playback(source, action) if input.playback_enabled() => {
-                            input.playback_action(source, action);
+                            let applied = input.playback_action(source, action);
+                            if matches!(
+                                action,
+                                PlaybackAction::SetCaptions(_) | PlaybackAction::ToggleCaptions
+                            ) {
+                                if let Some(pairing) = pairing.upgrade() {
+                                    pairing.milestone(
+                                        socket,
+                                        if applied {
+                                            "Subtitle action sent to player"
+                                        } else {
+                                            "Subtitle control unavailable"
+                                        },
+                                    );
+                                }
+                            }
                         }
                         MediaCommand::Playback(..) => {}
                     }
@@ -1003,7 +1071,8 @@ impl CompanionSession {
                 self.handle_media_control(xid, content, is_event).await?
             }
             Some("ToggleCaptions") => {
-                self.queue_playback_action(PlaybackAction::ToggleCaptions, None);
+                let action = caption_action(content).unwrap_or(PlaybackAction::ToggleCaptions);
+                self.queue_playback_action(action, None);
                 if !is_event {
                     self.send_response(xid, None, 0).await?;
                 }
@@ -1155,9 +1224,13 @@ impl CompanionSession {
             } else {
                 Duration::from_secs(2)
             };
-        let queue = self
-            .media_commands
-            .get_or_insert_with(|| MediaCommands::start(self.input.clone()));
+        let queue = self.media_commands.get_or_insert_with(|| {
+            MediaCommands::start(
+                self.input.clone(),
+                Arc::downgrade(&self.pairing),
+                self.connection_number,
+            )
+        });
         // Under sustained stalls, bound the pending work and avoid replaying
         // old presses once the browser starts responding again.
         if queue
@@ -1174,6 +1247,19 @@ impl CompanionSession {
     }
 
     fn queue_playback_action(&mut self, action: PlaybackAction, seek: Option<Weak<()>>) {
+        if matches!(
+            action,
+            PlaybackAction::SetCaptions(_) | PlaybackAction::ToggleCaptions
+        ) {
+            self.pairing.milestone(
+                self.connection_number,
+                if self.playback.is_some() {
+                    "Subtitle request received"
+                } else {
+                    "Subtitle request without an active player"
+                },
+            );
+        }
         let Some(playback) = self.playback else {
             return;
         };
@@ -1643,20 +1729,7 @@ impl CompanionSession {
                 ),
             )])),
             Some(13) => {
-                let action = match content
-                    .get("MediaCaptionSetting")
-                    .or_else(|| content.get("_cse"))
-                {
-                    Some(Value::Bool(enabled)) => Some(PlaybackAction::SetCaptions(*enabled)),
-                    Some(setting) => match setting.as_int() {
-                        Some(2) => Some(PlaybackAction::SetCaptions(true)),
-                        Some(3) => Some(PlaybackAction::SetCaptions(false)),
-                        Some(4) => Some(PlaybackAction::ToggleCaptions),
-                        _ => None,
-                    },
-                    None => None,
-                };
-                if let Some(action) = action {
+                if let Some(action) = caption_action(content) {
                     self.queue_playback_action(action, None);
                 }
                 None
@@ -1815,7 +1888,7 @@ impl CompanionSession {
             _ => {}
         }
         let touch = self.touch.as_ref()?;
-        if touch.scrolling {
+        if touch.edge.is_some() {
             None
         } else if touch.dragging {
             Some(touch.updated + DRAG_IDLE_LIMIT)
@@ -1859,7 +1932,7 @@ impl CompanionSession {
         if dragging {
             self.input.end_drag();
         }
-        if dragging || touch.is_some_and(|touch| touch.scrolling) {
+        if dragging || touch.is_some_and(|touch| touch.edge.is_some()) {
             self.suppress_click_echo(Instant::now());
         }
     }
@@ -1918,7 +1991,7 @@ impl CompanionSession {
                 }
                 let dragging = matches!(press, Some(SelectPress::Dragging(_)));
                 let right_clicked = matches!(press, Some(SelectPress::Consumed));
-                let scrolling = self.mode == TrackpadMode::Mouse
+                let edge = self.mode == TrackpadMode::Mouse
                     && !dragging
                     && !right_clicked
                     && self.pairing.controls().in_scroll_strip(x, self.touch_width);
@@ -1932,36 +2005,47 @@ impl CompanionSession {
                     drag_attempted: false,
                     dragging,
                     right_clicked,
-                    scrolling,
+                    edge: edge.then_some(EdgeGesture::Pending),
                 });
             }
             TouchPhase::Moved | TouchPhase::Ended => {
                 let Some(touch) = &mut self.touch else {
                     return;
                 };
-                if touch.scrolling {
-                    let dy = y.clamp(0.0, self.touch_height)
-                        - touch.last.1.clamp(0.0, self.touch_height);
-                    let delta = dy * (DEFAULT_TOUCH_SIZE / self.touch_height);
-                    // Keep the original position until the first real scroll.
-                    // Resting a finger never sends jitter, a click or a drag.
-                    if touch.distance == 0.0 && delta.abs() < SCROLL_SLOP {
-                        if phase == TouchPhase::Ended {
-                            self.clear_touch();
+                if let Some(edge) = touch.edge {
+                    let dx = (x - touch.last.0) * DEFAULT_TOUCH_SIZE / self.touch_width;
+                    let dy = (y.clamp(0.0, self.touch_height)
+                        - touch.last.1.clamp(0.0, self.touch_height))
+                        * DEFAULT_TOUCH_SIZE
+                        / self.touch_height;
+                    let gesture = edge.resolve(
+                        dx,
+                        dy,
+                        self.pairing.controls().in_scroll_strip(x, self.touch_width),
+                    );
+                    match gesture {
+                        EdgeGesture::Pending => {} // Accumulate motion from the original point.
+                        EdgeGesture::Pointer => {
+                            if point != touch.last {
+                                self.input.move_pointer(x - touch.last.0, y - touch.last.1);
+                            }
                         }
-                        return;
+                        EdgeGesture::Scroll => {
+                            if edge == EdgeGesture::Pending {
+                                self.pairing
+                                    .diagnostics
+                                    .scroll_gestures
+                                    .fetch_add(1, Ordering::Relaxed);
+                            }
+                            if dy != 0.0 {
+                                self.input.scroll_vertical(dy);
+                            }
+                        }
                     }
-                    if touch.distance == 0.0 {
-                        self.pairing
-                            .diagnostics
-                            .scroll_gestures
-                            .fetch_add(1, Ordering::Relaxed);
+                    touch.edge = Some(gesture);
+                    if gesture != EdgeGesture::Pending {
+                        touch.last = point;
                     }
-                    touch.distance += delta.abs();
-                    if delta != 0.0 {
-                        self.input.scroll_vertical(delta);
-                    }
-                    touch.last = point;
                     if phase == TouchPhase::Ended {
                         self.clear_touch();
                     }

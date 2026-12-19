@@ -316,7 +316,7 @@ define_class!(
                 JELLYFIN_INTRO => buttons.skip_intro = !buttons.skip_intro,
                 JELLYFIN_ALL => {
                     let enable = *buttons == myremote::JellyfinButtons::default();
-                    *buttons = myremote::JellyfinButtons { guide: enable, subtitles: enable, skip_intro: enable };
+                    *buttons = myremote::JellyfinButtons { guide: false, subtitles: enable, skip_intro: enable };
                 }
                 tag => {
                     let Some((_, _, percent)) = SCROLL_WIDTHS.iter().find(|entry| entry.0 == tag) else {
@@ -930,7 +930,7 @@ impl MenuController {
         if let Some(item) = menu.itemWithTag(JELLYFIN_ALL) {
             item.setEnabled(active.is_some());
             item.setTitle(if buttons == myremote::JellyfinButtons::default() {
-                objc2_foundation::ns_string!("Enable All")
+                objc2_foundation::ns_string!("Enable Subtitles and Skip Intro")
             } else {
                 objc2_foundation::ns_string!("Disable All")
             });
@@ -963,10 +963,10 @@ impl MenuController {
             &beta,
             "Jellyfin Buttons",
             &[
-                (JELLYFIN_GUIDE, "Guide — Open Library"),
                 (JELLYFIN_SUBTITLES, "Subtitles"),
                 (JELLYFIN_INTRO, "Next Track — Skip Intro"),
-                (JELLYFIN_ALL, "Enable All"),
+                (JELLYFIN_GUIDE, "Guide — Open Library (May Show Channels)"),
+                (JELLYFIN_ALL, "Enable Subtitles and Skip Intro"),
             ],
         );
         self.add_item(

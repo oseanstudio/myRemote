@@ -59,13 +59,13 @@ Sign out and back in, then run the AppImage as your desktop user. If FUSE is una
 | Direction buttons | Arrow keys. Start with `--mode dpad` to also map touch swipes to arrows and taps to Enter. |
 | Back | Escape |
 | TV button | Home key |
-| Guide and channel buttons, when shown | Tab and Page Up/Down. Guide opens the active library during Jellyfin Web playback on Mac. |
+| Guide, when enabled | Open the active library during Jellyfin Web playback on Mac. Otherwise press Tab. |
 | Play/Pause, volume and mute, when shown | Desktop media and volume controls |
 | Keyboard, on macOS | Type in the focused editable field using the Apple TV Remote keyboard. |
 
 On macOS, connect in Control Center and click an editable field, including a password field in an app. myRemote signals the iPhone to show its keyboard and forwards text, including completed swipe-typed words when the iPhone offers QuickPath. This uses the same Accessibility permission as pointer control. myRemote leaves the clipboard alone, and the contents of the Mac's text field stay on the Mac.
 
-**One-finger scrolling on Mac** — Move the pointer over the window you want to scroll. Lift your finger, then start a fresh swipe near the right edge of the Remote touchpad. Swipe up to read farther down, or down to go back up. Starting inside the strip keeps scrolling even if you drift toward the center. A swipe that starts outside it always moves the pointer. In the myRemote menu, **Right Edge Scrolling** lets you choose Narrow (15%), Standard (20%), Wide (25%) or Off. **Beta → Connection Report…** counts recognized scroll gestures. Scrolling requires mouse mode.
+**One-finger scrolling on Mac** — Move the pointer over the window you want to scroll. Lift your finger, then start a fresh swipe near the right edge of the Remote touchpad. Swipe up to read farther down, or down to go back up. Scroll with a clearly vertical swipe inside the strip. Sideways and diagonal swipes move the pointer, even if they start at the right edge. Moving out of the strip or turning sharply sideways returns to pointer movement until you lift your finger. In the myRemote menu, **Right Edge Scrolling** lets you choose Narrow (15%), Standard (20%), Wide (25%) or Off. **Beta → Connection Report…** counts recognized scroll gestures. Scrolling requires mouse mode.
 
 On macOS, Play/Pause and TV control playback and fullscreen in the active browser or supported media player.
 
@@ -73,12 +73,12 @@ While a Jellyfin or YouTube video page is in the foreground, myRemote uses macOS
 
 ### Jellyfin Web controls on Mac
 
-Open **myRemote → Beta → Jellyfin Buttons** on the Mac. Turn on one button at a time or choose **Enable All**. These controls start off. Keep Jellyfin Web playing in the foreground, connect the iPhone, then move a finger on the touchpad. After the first touch or button press, myRemote offers available controls on the next player check. iOS decides which buttons appear. The normal skip controls still work independently.
+Open **myRemote → Beta → Jellyfin Buttons** on the Mac. Choose **Enable Subtitles and Skip Intro** or turn on individual buttons. These controls start off. Keep Jellyfin Web playing in the foreground, connect the iPhone, then move a finger on the touchpad. After the first touch or button press, myRemote offers available controls on the next player check. iOS decides which buttons appear. The normal skip controls still work independently.
 
 If the active connection drops unexpectedly within five seconds of offering buttons, myRemote pauses the extra buttons until you re-enable them or restart myRemote. **Beta → Connection Report…** shows recent offers and pauses. No custom Continue Watching cards are sent.
 
-- **Guide** is offered when Remote requests supported actions. It opens the active server’s library in the current browser. myRemote reads the local player address and drops the video parameters. It sends no server address to the phone.
-- **Subtitles** toggles between Off and the first available track in the English Jellyfin Web menu. If the browser hides the selected track, myRemote uses its last selection for this page and initially assumes Off. A manual change in Jellyfin may take another tap. If the controls are hidden, move the pointer over the video.
+- **Guide** is a separate opt-in because iOS may show channel buttons with it. Version 2.21.1 turns Guide off on upgrade and ignores channel presses. The other button preferences are preserved. Guide opens the active server’s library in the current browser. myRemote reads the local player address and drops the video parameters. It sends no server address to the phone.
+- **Subtitles** toggles between Off and the first available track in the English Jellyfin Web menu. If the browser hides the selected track, myRemote uses its last selection for this page and initially assumes Off. A manual change in Jellyfin may take another tap. If the controls are hidden, move the pointer over the video. **Beta → Connection Report…** records subtitle requests and whether myRemote could operate the player control.
 - **Next Track** presses **Skip Intro** only while the player exposes that button. A late tap cannot advance to another episode.
 
 ### Receive AirPlay audio on Mac
