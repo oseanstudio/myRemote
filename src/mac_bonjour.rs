@@ -9,8 +9,8 @@ use std::time::{Duration, Instant};
 
 use myremote::DiscoveryRecord;
 
-// dns_sd.h: include peer-to-peer and AWDL on the default interface set.
-const INCLUDE_PEERS: u32 = 0x20000 | 0x100000;
+// A conflicting peer record must never create another picker name.
+const NO_AUTO_RENAME: u32 = 0x8;
 type PeerRoute = (DiscoveryRecord, Weak<AtomicU16>);
 
 const PENDING: i32 = i32::MAX;
@@ -66,6 +66,7 @@ pub enum Status {
 
 pub struct Bonjour {
     state: Arc<[AtomicI32]>,
+    lan_count: usize,
     stop: Arc<AtomicBool>,
     retry: RetryDiscovery,
     routes: mpsc::Sender<Vec<PeerRoute>>,
@@ -86,23 +87,23 @@ impl Bonjour {
         name: &str,
         ip: Option<Ipv4Addr>,
         records: Vec<DiscoveryRecord>,
-        expect_routes: bool,
+        allow_nearby: bool,
     ) -> io::Result<Self> {
         let interface = interface_index(ip)?;
         let name = CString::new(name)?;
-        let state: Arc<[AtomicI32]> = (0..records.len())
-            .map(|_| AtomicI32::new(PENDING))
-            .collect();
+        let lan_count = records.len();
+        let count = if allow_nearby {
+            2 * lan_count
+        } else {
+            lan_count
+        };
+        let state: Arc<[AtomicI32]> = (0..count).map(|_| AtomicI32::new(PENDING)).collect();
         let stop = Arc::new(AtomicBool::new(false));
         let retry = RetryDiscovery::default();
         let worker_state = state.clone();
         let worker_stop = stop.clone();
         let worker_retry = retry.clone();
         let (routes, updates) = mpsc::channel();
-        if !expect_routes {
-            // A LAN-only receiver can advertise immediately.
-            let _ = routes.send(Vec::new());
-        }
         let thread = thread::Builder::new()
             .name("myremote-bonjour".into())
             .spawn(move || {
@@ -118,6 +119,7 @@ impl Bonjour {
             })?;
         Ok(Self {
             state,
+            lan_count,
             stop,
             retry,
             routes,
@@ -125,8 +127,7 @@ impl Bonjour {
         })
     }
 
-    // Only the current transport gets a Bonjour advertisement. The regular
-    // listener stays bound for cached LAN addresses and immediate fallback.
+    // Nearby listeners can start, fail and recover without touching LAN records.
     pub fn set_peer_routes(&self, routes: Vec<PeerRoute>) {
         let _ = self.routes.send(routes);
     }
@@ -136,8 +137,15 @@ impl Bonjour {
     }
 
     pub fn status(&self) -> Status {
-        let codes: Vec<_> = self
-            .state
+        Self::registration_status(&self.state[..self.lan_count])
+    }
+
+    pub fn nearby_status(&self) -> Status {
+        Self::registration_status(&self.state[self.lan_count..])
+    }
+
+    fn registration_status(state: &[AtomicI32]) -> Status {
+        let codes: Vec<_> = state
             .iter()
             .map(|code| code.load(Ordering::Relaxed))
             .collect();
@@ -196,9 +204,9 @@ impl Drop for Registration {
 }
 
 struct Service<'a> {
-    record: &'a DiscoveryRecord,
-    peer: Option<PeerRoute>,
-    peer_port: u16,
+    record: DiscoveryRecord,
+    interface: u32,
+    peer_port: Option<Weak<AtomicU16>>,
     status: &'a AtomicI32,
     registration: Option<Registration>,
     // The callback address must stay stable until the registration is deallocated.
@@ -208,21 +216,43 @@ struct Service<'a> {
     retry_delay: Duration,
 }
 
-impl Service<'_> {
-    fn refresh_route(&mut self, now: Instant) {
-        let port = self
-            .peer
-            .as_ref()
-            .and_then(|(_, port)| port.upgrade())
+impl<'a> Service<'a> {
+    fn new(record: DiscoveryRecord, interface: u32, status: &'a AtomicI32) -> Self {
+        let now = Instant::now();
+        Self {
+            record,
+            interface,
+            peer_port: None,
+            status,
+            registration: None,
+            reply: Box::new(AtomicI32::new(PENDING)),
+            reply_due: now,
+            retry_at: now,
+            retry_delay: RETRY_MIN,
+        }
+    }
+
+    fn refresh_peer(&mut self, interface: u32, now: Instant) {
+        let Some(source) = &self.peer_port else {
+            return;
+        };
+        let port = source
+            .upgrade()
             .map_or(0, |port| port.load(Ordering::Acquire));
-        if port == self.peer_port {
+        if (interface, port) == (self.interface, self.record.port) {
             return;
         }
-        self.peer_port = port;
+        self.interface = interface;
+        self.record.port = port;
         self.registration = None;
         self.status.store(PENDING, Ordering::Relaxed);
         self.retry_at = now;
         self.retry_delay = RETRY_MIN;
+    }
+
+    fn route_available(&self) -> bool {
+        // Index zero means "all regular interfaces", never use it for a missing peer.
+        self.peer_port.is_none() || (self.interface != 0 && self.record.port != 0)
     }
 
     fn retry_now(&mut self, now: Instant) {
@@ -267,22 +297,6 @@ impl Service<'_> {
     }
 }
 
-fn initial_routes(updates: &mpsc::Receiver<Vec<PeerRoute>>, stop: &AtomicBool) -> Vec<PeerRoute> {
-    let budget = Duration::from_millis(250);
-    let deadline = Instant::now() + budget;
-    let routes = updates.recv_timeout(budget).unwrap_or_default();
-    while Instant::now() < deadline
-        && !stop.load(Ordering::Relaxed)
-        && routes.iter().any(|(_, port)| {
-            port.upgrade()
-                .is_some_and(|value| value.load(Ordering::Acquire) == 0)
-        })
-    {
-        thread::sleep(Duration::from_millis(2));
-    }
-    routes
-}
-
 fn process(
     interface: u32,
     name: &CString,
@@ -292,57 +306,63 @@ fn process(
     retry: &RetryDiscovery,
     updates: mpsc::Receiver<Vec<PeerRoute>>,
 ) {
+    // Register immediately with the system's normal LAN hostname and ports.
+    // Including AWDL on these records would also publish the peer hostname,
+    // port and connect flag on Wi-Fi, even for phones on the same LAN.
+    let (lan_state, peer_state) = state.split_at(records.len());
     let mut services: Vec<_> = records
         .iter()
-        .zip(state)
-        .map(|(record, status)| Service {
-            record,
-            peer: None,
-            peer_port: 0,
-            status,
-            registration: None,
-            reply: Box::new(AtomicI32::new(PENDING)),
-            reply_due: Instant::now(),
-            retry_at: Instant::now(),
-            retry_delay: RETRY_MIN,
-        })
+        .cloned()
+        .zip(lan_state)
+        .map(|(record, status)| Service::new(record, interface, status))
         .collect();
-    // Resolve the first route before DNSServiceRegister. Publishing LAN first
-    // lets a fast resolver cache that port during Nearby startup. Wait only
-    // on the worker thread and keep LAN available if peer startup stalls.
-    let mut initial = Some(initial_routes(&updates, stop));
-    let mut sockets = Vec::with_capacity(services.len());
+    let mut sockets = Vec::with_capacity(state.len());
+    let mut peer_interface = 0;
+    let mut check_interface = Instant::now();
     while !stop.load(Ordering::Relaxed) {
         sockets.clear();
         let retry_requested = retry.0.swap(false, Ordering::Relaxed);
         let now = Instant::now();
-        if let Some(routes) = initial.take().into_iter().chain(updates.try_iter()).last() {
-            for service in &mut services {
-                service.peer = routes
-                    .iter()
-                    .find(|(record, _)| record.service_type == service.record.service_type)
-                    .cloned();
+        if let Some(routes) = updates.try_iter().last() {
+            services.truncate(records.len());
+            for status in peer_state {
+                status.store(PENDING, Ordering::Relaxed);
             }
+            for ((record, port), status) in routes.into_iter().zip(peer_state) {
+                let mut service = Service::new(record, 0, status);
+                service.peer_port = Some(port);
+                services.push(service);
+            }
+            check_interface = now;
+        }
+        if services.len() > records.len() && (retry_requested || now >= check_interface) {
+            peer_interface = unsafe { libc::if_nametoindex(c"awdl0".as_ptr()) };
+            check_interface = now + Duration::from_secs(2);
         }
         for service in &mut services {
-            service.refresh_route(now);
+            service.refresh_peer(peer_interface, now);
             if retry_requested {
                 service.retry_now(now);
             }
             service.expire_pending(now);
-            if service.registration.is_none()
+            if service.route_available()
+                && service.registration.is_none()
                 && service.status.load(Ordering::Relaxed) != BAD_PARAM
                 && now >= service.retry_at
             {
                 service.reply.store(PENDING, Ordering::Relaxed);
-                let (record, flags) = match &mut service.peer {
-                    Some((peer, _)) if service.peer_port != 0 => {
-                        peer.port = service.peer_port;
-                        (&*peer, INCLUDE_PEERS)
-                    }
-                    _ => (service.record, 0),
+                let flags = if service.peer_port.is_some() {
+                    NO_AUTO_RENAME
+                } else {
+                    0
                 };
-                match register(interface, flags, name, record, &service.reply) {
+                match register(
+                    service.interface,
+                    flags,
+                    name,
+                    &service.record,
+                    &service.reply,
+                ) {
                     Ok(registration) => {
                         service.registration = Some(registration);
                         service.reply_due = Instant::now() + REGISTRATION_TIMEOUT;
@@ -486,35 +506,39 @@ mod tests {
     use super::*;
 
     #[test]
-    fn bonjour_falls_back_to_lan_until_the_peer_listener_is_ready_again() {
+    fn nearby_never_replaces_lan_even_when_awdl_or_its_listener_restarts() {
         let record = DiscoveryRecord {
             service_type: "_companion-link._tcp".into(),
             port: 49053,
             txt: vec![],
         };
         let port = Arc::new(AtomicU16::new(49056));
-        let status = AtomicI32::new(0);
+        let lan_status = AtomicI32::new(0);
+        let peer_status = AtomicI32::new(PENDING);
+        let mut lan = Service::new(record.clone(), 0, &lan_status);
+        let mut peer = Service::new(record, 0, &peer_status);
+        peer.peer_port = Some(Arc::downgrade(&port));
         let now = Instant::now();
-        let mut service = Service {
-            record: &record,
-            peer: Some((record.clone(), Arc::downgrade(&port))),
-            peer_port: 0,
-            status: &status,
-            registration: None,
-            reply: Box::new(AtomicI32::new(PENDING)),
-            reply_due: now,
-            retry_at: now + RETRY_MAX,
-            retry_delay: RETRY_MAX,
-        };
-        for value in [49056, 0, 49056] {
+        for (index, value) in [
+            (0, 49056),
+            (16, 49056),
+            (16, 0),
+            (16, 49056),
+            (0, 49056),
+            (18, 49056),
+        ] {
             port.store(value, Ordering::Release);
-            service.refresh_route(now);
-            assert_eq!(service.peer_port, value);
-            assert_eq!(service.retry_at, now);
-            assert_eq!(status.load(Ordering::Relaxed), PENDING);
+            lan.refresh_peer(index, now);
+            peer.refresh_peer(index, now);
+            assert!(lan.route_available());
+            assert_eq!((lan.interface, lan.record.port), (0, 49053));
+            assert_eq!(lan_status.load(Ordering::Relaxed), 0);
+            assert_eq!(peer.route_available(), index != 0 && value != 0);
+            assert_eq!((peer.interface, peer.record.port), (index, value));
+            assert_eq!(peer.retry_at, now);
         }
         drop(port);
-        service.refresh_route(now);
-        assert_eq!(service.peer_port, 0);
+        peer.refresh_peer(18, now);
+        assert!(!peer.route_available());
     }
 }

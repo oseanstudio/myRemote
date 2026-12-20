@@ -17,7 +17,7 @@ use tokio::time::{timeout, timeout_at, Instant};
 use tracing::{debug, warn};
 
 use crate::pairing::{Role, PAIRING_WINDOW};
-use crate::session::{CompanionSession, DEVICE_MODEL, SOURCE_VERSION};
+use crate::session::{CompanionSession, Endpoint, DEVICE_MODEL, SOURCE_VERSION};
 use crate::{Error, PairingState, RemoteInput, Result, TrackpadMode};
 
 const MAX_FRAME_SIZE: usize = 64 * 1024;
@@ -105,7 +105,7 @@ impl PeerTarget {
                     self.pairing.clone(),
                     self.name.clone(),
                     self.mode,
-                    (port != 0).then_some(port),
+                    Endpoint::Nearby(port),
                 )
                 .await
                 {
@@ -556,7 +556,7 @@ async fn companion_endpoint(
                 let (name, pairing, input) = (name.clone(), pairing.clone(), input.clone());
                 clients.spawn(async move {
                     let result = match configure_tcp(&stream) {
-                        Ok(()) => run_session(stream.into_split(), Some(displaced), input, pairing, name, mode, advertised_port).await,
+                        Ok(()) => run_session(stream.into_split(), Some(displaced), input, pairing, name, mode, Endpoint::Direct(advertised_port)).await,
                         Err(error) => Err(error.into()),
                     };
                     if let Err(error) = result {
@@ -622,7 +622,7 @@ async fn run_session(
     pairing: Arc<PairingState>,
     name: Arc<str>,
     mode: TrackpadMode,
-    advertised_port: Option<u16>,
+    endpoint: Endpoint,
 ) -> Result<()> {
     let mut suspended = pairing.suspended.subscribe();
     if *suspended.borrow_and_update() {
@@ -630,7 +630,7 @@ async fn run_session(
     }
     let mut reader = BufReader::with_capacity(16 * 1024, reader);
     let (mut session, changes) =
-        CompanionSession::new(writer, input, pairing, name, mode, advertised_port);
+        CompanionSession::new(writer, input, pairing, name, mode, endpoint);
     let result = tokio::select! {
         biased;
         // The desktop can close idle or active sockets before its network goes to sleep.
@@ -808,6 +808,9 @@ mod tests {
             .await
             .contains_key(&tags::SALT));
 
+        assert!(state
+            .connection_report()
+            .contains("Socket opened · direct listener"));
         state.set_companion_suspended(true);
         let mut during_sleep = TcpStream::connect(address).await.unwrap();
         for stream in [&mut existing, &mut during_sleep] {

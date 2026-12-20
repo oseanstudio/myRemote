@@ -4,6 +4,7 @@ import asyncio
 from pathlib import Path
 import re
 import plistlib
+import socket
 import sys
 from tempfile import TemporaryDirectory
 from uuid import uuid4
@@ -26,9 +27,10 @@ async def find(process, pattern):
     raise AssertionError(f"Process ended before printing {pattern}")
 
 
-async def lookup(name, service, expected_port, txt_pattern=None):
+async def lookup(name, service, expected_port, txt_pattern=None, interface=None):
     browser = await asyncio.create_subprocess_exec(
-        "/usr/bin/dns-sd", "-L", name, service, "local.",
+        "/usr/bin/dns-sd", *(["-i", str(interface)] if interface else []),
+        "-L", name, service, "local.",
         stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.STDOUT,
     )
     try:
@@ -67,13 +69,16 @@ async def smoke(binary, directory, use_nearby):
             find(server, r"^Nearby ports" + endpoints + r"\s+AirPlay peer discovery (\d+)"), 12,
         ) if use_nearby else None
         ports = await asyncio.wait_for(find(server, r"^TCP ports" + endpoints), 10)
-        flags = "0x36F82" if nearby else "0x36782"
-        for service, port in zip(
-            ["_mediaremotetv._tcp", "_companion-link._tcp", "_airplay._tcp"],
-            (nearby or ports).groups(),
+        # Resolve both scopes under the very same name. A default lookup must
+        # return the direct ports even while all Nearby listeners are ready.
+        awdl = dict((name, i) for i, name in socket.if_nameindex()).get("awdl0")
+        for i, service in enumerate(
+            ["_mediaremotetv._tcp", "_companion-link._tcp", "_airplay._tcp"], 1
         ):
-            txt_pattern = rf"(?i)\brpFl={flags}\b" if service == "_companion-link._tcp" else None
-            await lookup(name, service, int(port), txt_pattern)
+            await lookup(name, service, int(ports[i]), r"(?i)\brpFl=0x36782\b" if i == 2 else None)
+            if nearby and awdl:
+                await lookup(name, service, int(nearby[i]),
+                             r"(?i)\brpFl=0x36F82\b" if i == 2 else None, awdl)
         if not nearby:
             return
         # Cached browse results include all active interfaces. A second
@@ -121,4 +126,4 @@ if __name__ == "__main__":
     with TemporaryDirectory(prefix="myremote-bonjour-") as directory:
         for use_nearby in [False, True]:
             asyncio.run(smoke(Path(sys.argv[1]).resolve(strict=True), directory, use_nearby))
-    print("Apple Bonjour resolved all services and verified the Nearby Companion AWDL connect flag.")
+    print("Apple Bonjour resolved direct LAN ports with Nearby off and on, and checked AWDL where available.")

@@ -387,6 +387,12 @@ pub(crate) struct CompanionSession {
     muted: bool,
 }
 
+pub(crate) enum Endpoint {
+    Direct(Option<u16>),
+    #[cfg(target_os = "macos")]
+    Nearby(u16),
+}
+
 impl CompanionSession {
     pub(crate) fn new(
         writer: impl AsyncWrite + Send + Sync + Unpin + 'static,
@@ -394,14 +400,22 @@ impl CompanionSession {
         pairing: Arc<PairingState>,
         device_name: Arc<str>,
         mode: TrackpadMode,
-        advertised_port: Option<u16>,
+        endpoint: Endpoint,
     ) -> (Self, watch::Receiver<Role>) {
         let connection_number = pairing
             .diagnostics
             .connections
             .fetch_add(1, Ordering::Relaxed)
             + 1;
-        pairing.milestone(connection_number, "Socket opened");
+        let (advertised_port, stage) = match endpoint {
+            Endpoint::Direct(port) => (port, "Socket opened · direct listener"),
+            #[cfg(target_os = "macos")]
+            Endpoint::Nearby(port) => (
+                (port != 0).then_some(port),
+                "Socket opened · Nearby listener",
+            ),
+        };
+        pairing.milestone(connection_number, stage);
         let (role, changes) = watch::channel(Role::Ready);
         let session = Self {
             writer: Box::new(writer),
@@ -2392,7 +2406,7 @@ mod tests {
             pairing.clone(),
             "private computer name".into(),
             TrackpadMode::Mouse,
-            None,
+            Endpoint::Direct(None),
         );
         assert_eq!(session.idle_limit(), Some(Duration::from_secs(15)));
         session.register_controller([1; 32]);
@@ -2449,7 +2463,7 @@ mod tests {
             pairing,
             "test".into(),
             TrackpadMode::Mouse,
-            None,
+            Endpoint::Direct(None),
         );
         session.register_controller([1; 32]);
         session.cipher = Some(CompanionCipher::new(&[0; 32], &[0; 32], 12).unwrap());
@@ -2499,7 +2513,7 @@ mod tests {
             pairing,
             "test".into(),
             TrackpadMode::Mouse,
-            None,
+            Endpoint::Direct(None),
         );
         session.register_controller([1; 32]);
         session.playback = Some(PlaybackState {

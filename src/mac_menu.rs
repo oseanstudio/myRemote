@@ -378,8 +378,14 @@ define_class!(
                 } else {
                     "needs Accessibility permission"
                 };
-                format!("myRemote {} · Bonjour {discovery} · Nearby {}\nMouse control · {pointer}\n{}", crate::VERSION,
-                    if state.nearby_enabled.get() { "on" } else { "off" }, active.state.connection_report())
+                let nearby = if state.nearby_enabled.get() {
+                    active.bonjour.as_ref().map_or_else(|| "unavailable".to_string(),
+                        |service| format!("{:?}", service.nearby_status()))
+                } else {
+                    "off".to_string()
+                };
+                format!("myRemote {} · Bonjour {discovery} · Nearby {nearby}\nMouse control · {pointer}\n{}", crate::VERSION,
+                    active.state.connection_report())
             });
             if let Some(report) = report {
                 self.show_report("Remote Connection Report", &report);
