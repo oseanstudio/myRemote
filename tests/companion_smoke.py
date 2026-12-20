@@ -1115,6 +1115,20 @@ async def discovery_probes(port_line, device):
         writer.close()
 
 
+def check_report(binary, state, listener):
+    if sys.platform != "darwin":
+        return
+    path = Path(state) / "report.sock"
+    assert path.is_socket() and path.stat().st_mode & 0o777 == 0o600
+    command = [binary, "--state-dir", state, "--connection-report"]
+    report = subprocess.check_output(command, text=True, timeout=5)
+    assert report.startswith("myRemote ") and "Mouse control · disabled in dry run" in report
+    assert f"Socket opened · {listener} listener" in report and "Remote started" in report
+    assert "Test phone" not in report and "myRemote smoke test" not in report
+    assert "Pairing code" not in report and "127.0.0.1" not in report
+    assert subprocess.run(command + ["--forget-phones"], capture_output=True, timeout=5).returncode == 2
+
+
 async def exercise(binary, state):
     with receiver(binary, state, "--pair", default_network=True) as (port, expect):
         pin = int(expect(r"Pairing code (\d{4})")[1])
@@ -1125,6 +1139,7 @@ async def exercise(binary, state):
         try:
             await client.start()
             identity, session_id = await start_remote(client)
+            check_report(binary, state, "direct")
             await asyncio.wait_for(discovery_probes(expect.ports, identity), 2)
         finally:
             client.stop()
@@ -1241,6 +1256,7 @@ async def exercise_nearby(binary, state):
         try:
             await client.start()
             identity, _ = await start_remote(client)
+            check_report(binary, state, "Nearby")
             await asyncio.wait_for(discovery_probes(expect.ports, identity), 2)
             await command(client, "_hidC", {"_hidC": 1, "_hBtS": 2})
             expect(r"^Received button up$")
@@ -1263,10 +1279,20 @@ async def exercise_nearby(binary, state):
 if __name__ == "__main__":
     executable = Path(sys.argv[1]).resolve(strict=True)
     # Resolve the executable before creating a short-lived pairing directory.
-    with TemporaryDirectory(prefix="myremote-smoke-", dir=executable.parent) as directory:
+    # macOS Unix socket paths are bounded, including for deeply nested builds.
+    parent = "/tmp" if sys.platform == "darwin" else executable.parent
+    with TemporaryDirectory(prefix="myremote-smoke-", dir=parent) as directory:
         if sys.argv[2:] == ["--nearby"]:
             asyncio.run(exercise_nearby(executable, directory))
             print("Nearby Companion pairing, verified input, and shared LAN identity passed.")
         else:
             asyncio.run(exercise(executable, directory))
             print("Companion pairing, reconnect, simultaneous controllers, keyboard, gestures, and media passed.")
+        if sys.platform == "darwin":
+            assert not (Path(directory) / "report.sock").exists()
+            stopped = subprocess.run(
+                [executable, "--state-dir", directory, "--connection-report"],
+                capture_output=True, timeout=5,
+            )
+            assert stopped.returncode == 1 and not stopped.stdout
+            print("Live connection report and clean shutdown passed.")

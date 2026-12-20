@@ -67,6 +67,7 @@ pub enum Status {
 pub struct Bonjour {
     state: Arc<[AtomicI32]>,
     lan_count: usize,
+    nearby_enabled: AtomicBool,
     stop: Arc<AtomicBool>,
     retry: RetryDiscovery,
     routes: mpsc::Sender<Vec<PeerRoute>>,
@@ -120,6 +121,7 @@ impl Bonjour {
         Ok(Self {
             state,
             lan_count,
+            nearby_enabled: AtomicBool::new(false),
             stop,
             retry,
             routes,
@@ -129,6 +131,8 @@ impl Bonjour {
 
     // Nearby listeners can start, fail and recover without touching LAN records.
     pub fn set_peer_routes(&self, routes: Vec<PeerRoute>) {
+        self.nearby_enabled
+            .store(!routes.is_empty(), Ordering::Relaxed);
         let _ = self.routes.send(routes);
     }
 
@@ -140,8 +144,10 @@ impl Bonjour {
         Self::registration_status(&self.state[..self.lan_count])
     }
 
-    pub fn nearby_status(&self) -> Status {
-        Self::registration_status(&self.state[self.lan_count..])
+    pub fn nearby_status(&self) -> Option<Status> {
+        self.nearby_enabled
+            .load(Ordering::Relaxed)
+            .then(|| Self::registration_status(&self.state[self.lan_count..]))
     }
 
     fn registration_status(state: &[AtomicI32]) -> Status {

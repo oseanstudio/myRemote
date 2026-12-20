@@ -78,6 +78,7 @@ struct State {
     runtime: Runtime,
     menu: Retained<NSMenu>,
     active: RefCell<Option<ActiveReceiver>>,
+    report: RefCell<Option<crate::mac_report::Server>>,
     power_notifications: RefCell<Option<PowerNotifications>>,
     error: RefCell<Option<String>>,
     accessibility_approval: RefCell<Option<ApprovalWatch>>,
@@ -113,7 +114,7 @@ define_class!(
                 return;
             }
             let active = self.ivars().active.borrow();
-            let discovery = active.as_ref().and_then(|receiver| receiver.bonjour.as_ref())
+            let discovery = active.as_ref().and_then(|receiver| receiver.bonjour.as_deref())
                 .map(mac_bonjour::Bonjour::status);
             let status = match discovery {
                 Some(mac_bonjour::Status::Starting) => Some("Starting Bonjour discovery…"),
@@ -365,27 +366,8 @@ define_class!(
         fn connection_report(&self, _sender: &NSMenuItem) {
             let state = self.ivars();
             let report = state.active.borrow().as_ref().map(|active| {
-                let discovery = active.bonjour.as_ref().map_or_else(
-                    || "Bridge".to_string(), |service| format!("{:?}", service.status()));
-                // A fresh permission probe can succeed while this process is
-                // still blocked. Check the same gate used by move_pointer.
-                let pointer = if state.options.dry_run {
-                    "disabled in dry run"
-                } else if input::can_post_input() {
-                    "allowed"
-                } else if self.accessibility_permission() == Permission::PostEvents {
-                    "restart myRemote to apply permission"
-                } else {
-                    "needs Accessibility permission"
-                };
-                let nearby = if state.nearby_enabled.get() {
-                    active.bonjour.as_ref().map_or_else(|| "unavailable".to_string(),
-                        |service| format!("{:?}", service.nearby_status()))
-                } else {
-                    "off".to_string()
-                };
-                format!("myRemote {} · Bonjour {discovery} · Nearby {nearby}\nMouse control · {pointer}\n{}", crate::VERSION,
-                    active.state.connection_report())
+                crate::mac_report::summary(&active.state, active.bonjour.as_deref(), state.options.dry_run,
+                    state.accessibility_approval.borrow().as_ref().map(ApprovalWatch::permission))
             });
             if let Some(report) = report {
                 self.show_report("Remote Connection Report", &report);
@@ -471,6 +453,7 @@ impl MenuController {
             runtime,
             menu,
             active: RefCell::new(None),
+            report: RefCell::new(None),
             power_notifications: RefCell::new(None),
             error: RefCell::new(None),
             accessibility_approval: RefCell::new(approval),
@@ -500,9 +483,20 @@ impl MenuController {
                         &receiver.state,
                         receiver
                             .bonjour
-                            .as_ref()
+                            .as_deref()
                             .map(mac_bonjour::Bonjour::retry_handle),
                     )));
+                let permission = state
+                    .accessibility_approval
+                    .borrow()
+                    .as_ref()
+                    .map(ApprovalWatch::observer);
+                let _entered = state.runtime.enter();
+                state.report.replace(crate::mac_report::Server::start(
+                    &state.options,
+                    &receiver,
+                    permission,
+                ));
                 state.active.replace(Some(receiver));
                 state.error.replace(None);
             }
@@ -671,6 +665,7 @@ impl MenuController {
 
     fn stop(&self) {
         let state = self.ivars();
+        state.report.take();
         state.power_notifications.take();
         self.stop_handoff();
         if let Some(capture) = state.nearby_diagnostic.take() {

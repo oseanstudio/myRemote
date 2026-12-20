@@ -23,6 +23,8 @@ mod mac_menu;
 mod mac_peer;
 #[cfg(target_os = "macos")]
 mod mac_power;
+#[cfg(target_os = "macos")]
+mod mac_report;
 mod tailnet;
 #[cfg(any(windows, target_os = "linux"))]
 mod tray_menu;
@@ -70,6 +72,8 @@ struct Options {
     verbose: bool,
     #[cfg(target_os = "macos")]
     nearby: bool,
+    #[cfg(target_os = "macos")]
+    connection_report: bool,
 }
 
 impl Options {
@@ -104,6 +108,8 @@ impl Options {
             verbose: false,
             #[cfg(target_os = "macos")]
             nearby: false,
+            #[cfg(target_os = "macos")]
+            connection_report: false,
         };
         while let Some(arg) = args.next() {
             let arg = arg.to_str().ok_or("option must be valid Unicode")?;
@@ -158,10 +164,15 @@ impl Options {
                 "--verbose" => options.verbose = true,
                 #[cfg(target_os = "macos")]
                 "--nearby" => options.nearby = true,
+                #[cfg(target_os = "macos")]
+                "--connection-report" => options.connection_report = true,
                 "-h" | "--help" => {
                     println!("{HELP}");
                     #[cfg(target_os = "macos")]
-                    println!("  --nearby            Enable experimental peer-to-peer Wi-Fi");
+                    {
+                        println!("  --nearby            Enable experimental peer-to-peer Wi-Fi");
+                        println!("  --connection-report Print the running receiver's local connection report and exit");
+                    }
                     return Ok(None);
                 }
                 "-V" | "--version" => {
@@ -170,6 +181,18 @@ impl Options {
                 }
                 _ => return Err(format!("unknown option {arg}")),
             }
+        }
+        #[cfg(target_os = "macos")]
+        if options.connection_report {
+            if options.pair
+                || options.forget
+                || options.menu
+                || options.tailnet_bridge.is_some()
+                || options.tailnet_host.is_some()
+            {
+                return Err("--connection-report runs separately from receiver actions".into());
+            }
+            return Ok(Some(options));
         }
         let name = options.name.trim();
         if name.is_empty() || name.len() > 63 || name.chars().any(char::is_control) {
@@ -261,7 +284,7 @@ struct ActiveReceiver {
     receiver: Receiver,
     ip: IpAddr,
     #[cfg(target_os = "macos")]
-    bonjour: Option<mac_bonjour::Bonjour>,
+    bonjour: Option<Arc<mac_bonjour::Bonjour>>,
     #[cfg(target_os = "macos")]
     peer_target: Option<Arc<myremote::PeerTarget>>,
     tailnet: Option<tailnet::Host>,
@@ -346,7 +369,7 @@ async fn start_receiver(options: &Options) -> Result<ActiveReceiver, Box<dyn std
                 state,
                 receiver,
                 ip,
-                bonjour: Some(bonjour),
+                bonjour: Some(Arc::new(bonjour)),
                 peer_target,
                 tailnet: None,
             }),
@@ -406,6 +429,8 @@ async fn run(options: Options) -> Result<(), Box<dyn std::error::Error>> {
     } else {
         None
     };
+    #[cfg(target_os = "macos")]
+    let report = mac_report::Server::start(&options, &active, None);
     if active.ip.is_unspecified() {
         println!("{} is listening on all local interfaces.", options.name);
     } else {
@@ -446,7 +471,10 @@ async fn run(options: Options) -> Result<(), Box<dyn std::error::Error>> {
         }
     };
     #[cfg(target_os = "macos")]
-    drop(nearby);
+    {
+        drop(report);
+        drop(nearby);
+    }
     active.stop().await;
     result?;
     Ok(())
@@ -598,6 +626,14 @@ fn main() -> std::process::ExitCode {
 }
 
 fn launch(options: Options) -> Result<(), Box<dyn std::error::Error>> {
+    #[cfg(target_os = "macos")]
+    if options.connection_report {
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()?;
+        println!("{}", runtime.block_on(mac_report::read(&options))?);
+        return Ok(());
+    }
     update::clean_helper();
     let runtime = tokio::runtime::Builder::new_multi_thread()
         .enable_all()

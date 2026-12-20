@@ -192,6 +192,10 @@ impl ApprovalWatch {
         }
     }
 
+    pub fn observer(&self) -> watch::Receiver<Permission> {
+        self.observed.clone()
+    }
+
     pub fn permission(&self) -> Permission {
         *self.observed.borrow()
     }
