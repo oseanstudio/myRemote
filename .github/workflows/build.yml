@@ -56,9 +56,9 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          - runner: macos-15
+          - runner: macos-15-intel
             package: macOS-Universal
-            target: aarch64-apple-darwin
+            target: x86_64-apple-darwin
           - runner: ubuntu-24.04
             package: Linux-x86_64
             architecture: x86_64
@@ -197,7 +197,7 @@ jobs:
         run: |
           set -euo pipefail
           if [[ "$RUNNER_OS" == macOS ]]; then
-            cargo clean -p myremote --release --target "$TARGET" --target x86_64-apple-darwin
+            cargo clean -p myremote --release --target aarch64-apple-darwin --target x86_64-apple-darwin
           elif [[ "$RUNNER_OS" == Windows ]]; then
             cargo clean -p myremote --release --target "$TARGET"
           else
