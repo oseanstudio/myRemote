@@ -5,6 +5,7 @@ from pathlib import Path
 import re
 import plistlib
 import socket
+import subprocess
 import sys
 from tempfile import TemporaryDirectory
 from uuid import uuid4
@@ -56,6 +57,16 @@ async def browse_peer_airplay(name):
         await stop(browser)
 
 
+def active_awdl():
+    index = {name: i for i, name in socket.if_nameindex()}.get("awdl0")
+    if index is not None:
+        info = subprocess.check_output(["/sbin/ifconfig", "awdl0"], text=True, timeout=5)
+        if "RUNNING" in info and re.search(r"(?m)^\s*inet6?\s", info):
+            return index
+    print("Skipping interface-specific lookup. AWDL is absent or has no running IP interface.")
+    return None
+
+
 async def smoke(binary, directory, use_nearby):
     name = f"myRemote-Bonjour-{uuid4().hex[:8]}"
     server = await asyncio.create_subprocess_exec(
@@ -71,7 +82,7 @@ async def smoke(binary, directory, use_nearby):
         ports = await asyncio.wait_for(find(server, r"^TCP ports" + endpoints), 10)
         # Resolve both scopes under the very same name. A default lookup must
         # return the direct ports even while all Nearby listeners are ready.
-        awdl = dict((name, i) for i, name in socket.if_nameindex()).get("awdl0")
+        awdl = active_awdl() if nearby else None
         for i, service in enumerate(
             ["_mediaremotetv._tcp", "_companion-link._tcp", "_airplay._tcp"], 1
         ):
@@ -123,6 +134,8 @@ async def smoke(binary, directory, use_nearby):
 
 
 if __name__ == "__main__":
+    if not __debug__:
+        sys.exit("Enable Python assertions to run this test")
     with TemporaryDirectory(prefix="myremote-bonjour-") as directory:
         for use_nearby in [False, True]:
             asyncio.run(smoke(Path(sys.argv[1]).resolve(strict=True), directory, use_nearby))

@@ -92,7 +92,7 @@ impl Desktop {
         send(&[mouse(MOUSEEVENTF_LEFTUP, 0, 0)]);
     }
 
-    pub fn volume(&self) -> Option<f64> {
+    pub fn volume() -> Option<f64> {
         with_audio(|audio| unsafe {
             if audio.GetMute()?.as_bool() {
                 Ok(0.0)
@@ -103,7 +103,7 @@ impl Desktop {
         .ok()
     }
 
-    pub fn set_volume(&self, volume: f64) {
+    pub fn set_volume(volume: f64) {
         if let Err(error) = with_audio(|audio| unsafe {
             audio.SetMasterVolumeLevelScalar(volume as f32, std::ptr::null())?;
             if volume > 0.0 {

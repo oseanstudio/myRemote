@@ -68,6 +68,10 @@ pub trait RemoteInput: Send + Sync + 'static {
     fn playback_action(&self, _source: VideoSource, _action: PlaybackAction) -> bool {
         false
     }
+    /// Backends without text input can skip the subscription's focus checks.
+    fn keyboard_enabled(&self) -> bool {
+        true
+    }
     /// Identifies the focused text field without reading its value.
     fn focused_text_field(&self) -> Option<u64> {
         None

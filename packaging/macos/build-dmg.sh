@@ -117,7 +117,8 @@ with subprocess.Popen(
 PY
 fi
 ln -s /Applications "$staging/Applications"
-hdiutil create -ov -format UDZO -volname "myRemote $version" -srcfolder "$staging" "dist/myRemote-macOS-Universal.dmg"
+# ULMO works on macOS 10.15 and newer. Keep the app symbols for crash reports.
+hdiutil create -ov -format ULMO -volname "myRemote $version" -srcfolder "$staging" "dist/myRemote-macOS-Universal.dmg"
 for attempt in 1 2 3; do
     if hdiutil verify "dist/myRemote-macOS-Universal.dmg"; then
         exit 0

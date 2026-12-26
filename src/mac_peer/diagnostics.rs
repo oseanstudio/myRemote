@@ -62,7 +62,7 @@ fn report(output: &[u8]) -> io::Result<String> {
         return Err(invalid());
     };
     Ok(format!(
-        "myRemote {} · 30-second Nearby check\n\nDirect Wi-Fi mDNS packets: {packets}\nCompanion queries from peers: {peer_queries}\nCompanion queries from this Mac: {mac_queries}\nNearby replies or announcements from this Mac: {answers}",
+        "myRemote {} · 30-second Nearby check\n\nDirect Wi-Fi mDNS packets: {packets}\nCompanion queries from peers: {peer_queries}\nCompanion queries from this Mac: {mac_queries}\nCompanion replies or announcements from this Mac: {answers}",
         crate::version_label(crate::VERSION)
     ))
 }
@@ -86,15 +86,17 @@ mod tests {
 IP6 (hlim 255, next-header UDP)\n\
     fe80::2.5353 > ff02::fb.5353: 0 PTR (QM)? _companion-link._tcp.local.\n\
     fe80::1%awdl0.5353 > ff02::fb.5353: 0 PTR (QU)? _companion-link._tcp.local.\n\
-    fe80::1.5353 > ff02::fb.5353: 0*- [0q] 1/0/0 _companion-link._tcp.local. PTR Mac-Nearby._companion-link._tcp.local.\n\
+    fe80::1.5353 > ff02::fb.5353: 0*- [0q] 1/0/0 _companion-link._tcp.local. PTR Mac._companion-link._tcp.local.\n\
+    fe80::1%awdl0.5353 > ff02::fb.5353: 0*- 1/0/0 Mac._companion-link._tcp.local. SRV hostname.local.:49056\n\
+    fe80::1.5353 > ff02::fb.5353: 0*- 1/0/0 Mac._airplay._tcp.local. SRV hostname.local.:49057\n\
     fe80::3.5353 > ff02::fb.5353: 0*- 1/0/0 _companion-link._tcp.local. PTR Other-Nearby._companion-link._tcp.local.\n\
     fe80::2.5353 > ff02::fb.5353: 0 PTR (QM)? _airdrop._tcp.local.\n").unwrap();
         let output = test.wait_with_output().unwrap();
         assert!(output.status.success());
-        assert_eq!(output.stdout, b"5 1 1 1\n");
+        assert_eq!(output.stdout, b"7 1 1 2\n");
         let formatted = report(&output.stdout).unwrap();
         assert!(formatted.contains("Companion queries from peers: 1"));
-        assert!(formatted.contains("Nearby replies or announcements from this Mac: 1"));
+        assert!(formatted.contains("Companion replies or announcements from this Mac: 2"));
         assert!(report(b"5 1 1 1 unexpected").is_err());
     }
 

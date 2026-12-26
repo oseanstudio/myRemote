@@ -27,12 +27,28 @@ pub fn summary(
     permission: Option<Permission>,
 ) -> String {
     let discovery = bonjour.map_or_else(
-        || "Bridge".into(),
+        || "via Tailscale bridge".into(),
         |service| format!("{:?}", service.status()),
     );
-    let nearby = bonjour
-        .and_then(Bonjour::nearby_status)
-        .map_or_else(|| "off".into(), |status| format!("{status:?}"));
+    let nearby = bonjour.and_then(Bonjour::nearby_status).map_or_else(
+        || "off".into(),
+        |status| {
+            // Registration can be ready while the peer interface is dormant.
+            // Neither the index nor a local address proves phone reachability.
+            let awdl = match if_addrs::get_if_addrs() {
+                Ok(interfaces)
+                    if interfaces
+                        .iter()
+                        .any(|i| i.name == "awdl0" && i.is_oper_up()) =>
+                {
+                    "active"
+                }
+                Ok(_) => "inactive",
+                Err(_) => "unknown",
+            };
+            format!("{status:?} · AWDL {awdl}")
+        },
+    );
     // A fresh probe can succeed while the running process is still blocked.
     let pointer = if dry_run {
         "disabled in dry run"
@@ -161,6 +177,15 @@ impl Drop for Server {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_tailnet_host_reports_that_discovery_runs_on_the_bridge() {
+        let dir = tempfile::tempdir().unwrap();
+        let state = PairingState::open(dir.path()).unwrap();
+        let report = summary(&state, None, true, None);
+        assert!(report.contains("Bonjour via Tailscale bridge · Nearby off"));
+        assert!(report.contains("disabled in dry run"));
+    }
 
     #[tokio::test]
     async fn recovers_stale_socket_but_leaves_files_and_symlinks_alone() {

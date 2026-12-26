@@ -5,11 +5,7 @@ import re
 import subprocess
 
 
-def git(*args):
-    return subprocess.check_output(["git", *args])
-
-
-allowed_files = {".gitattributes", ".gitignore", "Cargo.toml", "Cargo.lock", "README.md", "LICENSE"}
+allowed_files = {".gitattributes", ".gitignore", "Cargo.toml", "Cargo.lock", "AGENTS.md", "README.md", "LICENSE"}
 allowed_dirs = {".github", "docs", "packaging", "src", "tests"}
 allowed_extensions = {".rs", ".md", ".py", ".sh", ".swift", ".yml", ".plist", ".rules", ".desktop", ".svg"}
 markers = re.compile(
@@ -21,9 +17,8 @@ markers = re.compile(
     re.IGNORECASE,
 )
 
-for entry in git("ls-files", "--stage", "-z").split(b"\0"):
-    if not entry:
-        continue
+
+def check_entry(entry, reader):
     header, name = entry.split(b"\t", 1)
     mode, digest, stage = header.decode().split()
     path = PurePosixPath(name.decode("utf-8"))
@@ -37,8 +32,25 @@ for entry in git("ls-files", "--stage", "-z").split(b"\0"):
     )
     if not allowed or ignored_name or mode not in {"100644", "100755"} or stage != "0":
         raise SystemExit(f"Unexpected public file: {path}")
-    content = git("cat-file", "blob", digest)
-    if len(content) > 512_000 or b"\0" in content or markers.search(content):
+    # Query the staged object, never the working copy. Read one response
+    # at a time so the size check bounds memory even for an accidental binary.
+    reader.stdin.write(digest.encode() + b"\n")
+    reader.stdin.flush()
+    oid, kind, length = reader.stdout.readline().split()
+    size = int(length)
+    if oid.decode() != digest or kind != b"blob" or not 0 <= size <= 512_000:
         raise SystemExit(f"Review this file before publishing: {path}")
+    content = reader.stdout.read(size)
+    if len(content) != size or reader.stdout.read(1) != b"\n" or b"\0" in content or markers.search(content):
+        raise SystemExit(f"Review this file before publishing: {path}")
+
+
+entries = subprocess.check_output(["git", "ls-files", "--stage", "-z"])
+with subprocess.Popen(["git", "cat-file", "--batch"], stdin=subprocess.PIPE, stdout=subprocess.PIPE) as reader:
+    for entry in entries.split(b"\0"):
+        if entry:
+            check_entry(entry, reader)
+if reader.returncode:
+    raise SystemExit("Failed to inspect the Git index.")
 
 print("Public source check passed.")

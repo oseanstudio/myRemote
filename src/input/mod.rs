@@ -27,6 +27,78 @@ const SCROLL_SCALE: f64 = 1.0; // pixels per touch unit
 #[cfg(not(target_os = "macos"))]
 const SCROLL_SCALE: f64 = 4.0; // 120 units per wheel detent
 
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+fn mixer_deadline() -> tokio::time::Instant {
+    tokio::time::Instant::now() + std::time::Duration::from_secs(2)
+}
+
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+fn mixer_output(program: &str, args: &[&str], until: tokio::time::Instant) -> io::Result<Vec<u8>> {
+    // Only called by the media worker inside spawn_blocking. Bound the
+    // subprocess itself, since dropping a blocking task would leave it running.
+    let runtime = tokio::runtime::Handle::try_current().map_err(io::Error::other)?;
+    let output = runtime.block_on(async {
+        if until <= tokio::time::Instant::now() {
+            return Err(io::ErrorKind::TimedOut.into());
+        }
+        let mut child = tokio::process::Command::new(program);
+        child
+            .args(args)
+            .stdin(std::process::Stdio::null())
+            .kill_on_drop(true);
+        tokio::time::timeout_at(until, child.output())
+            .await
+            .map_err(io::Error::from)?
+    })?;
+    if output.status.success() {
+        Ok(output.stdout)
+    } else {
+        Err(io::Error::other("mixer command failed"))
+    }
+}
+
+#[cfg(all(test, any(target_os = "macos", target_os = "linux")))]
+#[tokio::test]
+async fn hung_mixer_does_not_block_the_next_command() {
+    tokio::task::spawn_blocking(|| {
+        use tokio::time::{Duration, Instant};
+        let directory = tempfile::tempdir().unwrap();
+        let file = directory.path().join("child");
+        let short = Instant::now() + Duration::from_millis(500);
+        let args = [
+            "-c",
+            r#"echo $$ > "$1"; exec /bin/sleep 5"#,
+            "mixer",
+            file.to_str().unwrap(),
+        ];
+        let error = mixer_output("/bin/sh", &args, short).unwrap_err();
+        assert_eq!(error.kind(), io::ErrorKind::TimedOut);
+        let pid = std::fs::read_to_string(file).unwrap();
+        // Signal zero only checks existence. A timeout that leaves the
+        // subprocess alive would pass a follow-up command test alone.
+        let reaped_by = Instant::now() + Duration::from_secs(1);
+        while std::process::Command::new("/bin/kill")
+            .args(["-0", pid.trim()])
+            .output()
+            .unwrap()
+            .status
+            .success()
+        {
+            assert!(
+                Instant::now() < reaped_by,
+                "mixer child survived its timeout"
+            );
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        let until = Instant::now() + Duration::from_secs(1);
+        assert_eq!(mixer_output("/bin/echo", &["ok"], until).unwrap(), b"ok\n");
+        assert!(mixer_output("/bin/sh", &["-c", "exit 1"], until).is_err());
+        assert!(mixer_output("/nonexistent-myremote-mixer", &[], until).is_err());
+    })
+    .await
+    .unwrap();
+}
+
 pub struct Desktop {
     state: Mutex<PointerState>,
     speed: f64,
@@ -213,6 +285,10 @@ impl RemoteInput for Desktop {
         true
     }
 
+    fn keyboard_enabled(&self) -> bool {
+        cfg!(target_os = "macos")
+    }
+
     #[cfg(target_os = "macos")]
     fn focused_text_field(&self) -> Option<u64> {
         platform::Desktop::focused_text_field()
@@ -237,17 +313,11 @@ impl RemoteInput for Desktop {
     }
 
     fn volume(&self) -> Option<f64> {
-        #[cfg(target_os = "macos")]
-        return platform::Desktop::volume();
-        #[cfg(not(target_os = "macos"))]
-        self.state.lock().unwrap().device.volume()
+        platform::Desktop::volume()
     }
 
     fn set_volume(&self, volume: f64) {
-        #[cfg(target_os = "macos")]
         platform::Desktop::set_volume(volume);
-        #[cfg(not(target_os = "macos"))]
-        self.state.lock().unwrap().device.set_volume(volume);
     }
 }
 

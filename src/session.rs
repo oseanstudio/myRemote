@@ -2,7 +2,7 @@
 //! channel, including legacy Rapport and TVRemoteCore input messages.
 
 use std::sync::atomic::Ordering;
-use std::sync::{Arc, Weak};
+use std::sync::{Arc, Mutex, Weak};
 use std::time::Duration;
 
 use ed25519_dalek::{Signature, Signer, VerifyingKey};
@@ -260,8 +260,13 @@ struct SeekHold {
     active: Arc<()>,
 }
 
+const MEDIA_LIFETIME: Duration = Duration::from_secs(2);
+type VolumeSlot = Arc<Mutex<Option<(f64, Instant)>>>;
+
 enum MediaCommand {
     Button(&'static str),
+    ReadVolume(tokio::sync::oneshot::Sender<Option<f64>>),
+    SetVolume(VolumeSlot),
     Playback(VideoSource, PlaybackAction),
 }
 
@@ -271,14 +276,27 @@ struct QueuedMediaCommand {
     seek: Option<Weak<()>>,
 }
 
+fn can_deliver(role: &watch::Sender<Role>) -> bool {
+    matches!(*role.borrow(), Role::Ready | Role::Active)
+}
+
 struct MediaCommands {
+    pending_volume: Option<VolumeSlot>,
     sender: mpsc::Sender<QueuedMediaCommand>,
     worker: tokio::task::JoinHandle<()>,
 }
 
 impl MediaCommands {
-    fn start(input: Arc<dyn RemoteInput>, pairing: Weak<PairingState>, socket: u64) -> Self {
+    fn start(
+        input: Arc<dyn RemoteInput>,
+        pairing: Weak<PairingState>,
+        socket: u64,
+        role: watch::Sender<Role>,
+    ) -> Self {
         let (sender, mut receiver) = mpsc::channel::<QueuedMediaCommand>(16);
+        // Only this session owns the sender. A new session on the same
+        // active socket gets a different queue, even before abort is polled.
+        let lifetime = sender.downgrade();
         let worker = tokio::spawn(async move {
             // A browser can stall in Accessibility calls. Run these in order
             // on a separate lane so a slow action cannot hold up input frames.
@@ -286,14 +304,34 @@ impl MediaCommands {
             while let Some(command) = receiver.recv().await {
                 let input = input.clone();
                 let pairing = pairing.clone();
+                let role = role.clone();
+                let lifetime = lifetime.clone();
                 work.spawn_blocking(move || {
-                    if Instant::now() >= command.expires
-                        || command.seek.is_some_and(|hold| hold.strong_count() == 0)
-                    {
+                    if !can_deliver(&role) || lifetime.strong_count() == 0 {
                         return;
                     }
                     match command.command {
+                        MediaCommand::SetVolume(pending) => {
+                            // Consume even an expired slot so a later update
+                            // cannot be coalesced into a discarded command.
+                            let update = pending.lock().unwrap().take();
+                            if let Some((level, until)) = update {
+                                if Instant::now() < until {
+                                    input.set_volume(level);
+                                }
+                            }
+                        }
+                        _ if Instant::now() >= command.expires
+                            || command
+                                .seek
+                                .as_ref()
+                                .is_some_and(|hold| hold.strong_count() == 0) => {}
                         MediaCommand::Button(button) => input.button(button),
+                        MediaCommand::ReadVolume(reply) => {
+                            if !reply.is_closed() {
+                                let _ = reply.send(input.volume());
+                            }
+                        }
                         MediaCommand::Playback(source, action) if input.playback_enabled() => {
                             let applied = input.playback_action(source, action);
                             if matches!(
@@ -318,7 +356,11 @@ impl MediaCommands {
                 let _ = work.join_next().await;
             }
         });
-        Self { sender, worker }
+        Self {
+            sender,
+            worker,
+            pending_volume: None,
+        }
     }
 }
 
@@ -361,11 +403,11 @@ pub(crate) struct CompanionSession {
     role: watch::Sender<Role>,
     remote: RemoteState,
     background_probe: bool,
-    current_identifier: Option<String>,
     remote_session_id: u32,
     client_session_id: Option<u32>,
     keyboard_subscribed: bool,
     keyboard_probes: JoinSet<Option<u64>>,
+    next_keyboard_probe: Instant,
     keyboard: Option<KeyboardSession>,
     keyboard_edit_scope: Option<KeyboardEditScope>,
     focus_missing: bool,
@@ -435,11 +477,11 @@ impl CompanionSession {
             role,
             remote: RemoteState::Waiting,
             background_probe: false,
-            current_identifier: None,
             remote_session_id: 0,
             client_session_id: None,
             keyboard_subscribed: false,
             keyboard_probes: JoinSet::new(),
+            next_keyboard_probe: Instant::now(),
             keyboard: None,
             keyboard_edit_scope: None,
             focus_missing: false,
@@ -491,6 +533,11 @@ impl CompanionSession {
         match error {
             Error::Io(error) if error.kind() == std::io::ErrorKind::TimedOut => {
                 diagnostics.read_timeouts.fetch_add(1, Ordering::Relaxed);
+                if !self.is_verified() {
+                    diagnostics
+                        .preverify_timeouts
+                        .fetch_add(1, Ordering::Relaxed);
+                }
             }
             Error::Io(_) => {}
             _ => {
@@ -535,41 +582,64 @@ impl CompanionSession {
         self.send_frame(frame_type, &payload).await
     }
 
-    async fn send_encrypted_opack(&mut self, data: &Value) -> Result<()> {
+    // Only group replies that are ready together. Each still has its own
+    // authenticated header and counter. Never wait for another request.
+    async fn send_messages(&mut self, messages: &[Value]) -> Result<()> {
         let cipher = self
             .cipher
             .as_mut()
             .ok_or_else(|| Error::Protocol("encryption is not enabled".into()))?;
-        let plain = opack::pack(data);
-        let mut header = Vec::with_capacity(4);
-        header.push(FrameType::EOpack as u8);
-        header.extend_from_slice(&((plain.len() + 16) as u32).to_be_bytes()[1..]);
-        let encrypted = cipher.encrypt(&plain, Some(&header), None)?;
-        let mut out = header;
-        out.extend_from_slice(&encrypted);
+        let mut out = Vec::new();
+        for message in messages {
+            let plain = opack::pack(message);
+            let start = out.len();
+            out.reserve(4 + plain.len() + 16);
+            out.push(FrameType::EOpack as u8);
+            out.extend_from_slice(&((plain.len() + 16) as u32).to_be_bytes()[1..]);
+            let encrypted = cipher.encrypt(&plain, Some(&out[start..]), None)?;
+            out.extend_from_slice(&encrypted);
+        }
         self.write_raw(&out).await
+    }
+
+    fn response(xid: Option<&Value>, content: Option<Value>, result_type: Option<u64>) -> Value {
+        let mut response = Vec::with_capacity(4);
+        response.push(Value::kv(
+            "_c",
+            content.unwrap_or_else(|| Value::dict(vec![])),
+        ));
+        response.push(Value::kv("_t", Value::Int(3)));
+        if let Some(result_type) = result_type {
+            response.push(Value::kv("_rT", Value::Int(result_type)));
+        }
+        if let Some(xid) = xid {
+            response.push(Value::kv("_x", xid.clone()));
+        }
+        Value::Dict(response)
     }
 
     async fn send_response(
         &mut self,
         xid: Option<&Value>,
         content: Option<Value>,
-        result_type: u64,
+        result_type: Option<u64>,
     ) -> Result<()> {
-        let mut response = vec![
-            Value::kv("_c", content.unwrap_or(Value::dict(vec![]))),
-            Value::kv("_t", Value::Int(3)),
-        ];
-        if !matches!(
-            self.current_identifier.as_deref(),
-            Some("_systemInfo" | "SystemInfo" | "_sessionStart" | "_sessionStop")
-        ) {
-            response.push(Value::kv("_rT", Value::Int(result_type)));
-        }
-        if let Some(xid) = xid {
-            response.push(Value::kv("_x", xid.clone()));
-        }
-        self.send_encrypted_opack(&Value::Dict(response)).await
+        self.send_messages(&[Self::response(xid, content, result_type)])
+            .await
+    }
+
+    fn event(&mut self, identifier: &str, xid: Option<&Value>, content: Option<Value>) -> Value {
+        let xid = xid.cloned().unwrap_or_else(|| {
+            let id = self.next_event_id;
+            self.next_event_id = self.next_event_id.wrapping_add(1) | 0x8000_0000;
+            Value::Int(u64::from(id))
+        });
+        Value::dict(vec![
+            Value::kv("_i", Value::str(identifier)),
+            Value::kv("_t", Value::Int(1)),
+            Value::kv("_c", content.unwrap_or_else(|| Value::dict(vec![]))),
+            Value::kv("_x", xid),
+        ])
     }
 
     async fn send_event(
@@ -578,18 +648,8 @@ impl CompanionSession {
         xid: Option<&Value>,
         content: Option<Value>,
     ) -> Result<()> {
-        let mut event = vec![
-            Value::kv("_i", Value::str(identifier)),
-            Value::kv("_t", Value::Int(1)),
-            Value::kv("_c", content.unwrap_or(Value::dict(vec![]))),
-        ];
-        let xid = xid.cloned().unwrap_or_else(|| {
-            let id = self.next_event_id;
-            self.next_event_id = self.next_event_id.wrapping_add(1) | 0x8000_0000;
-            Value::Int(u64::from(id))
-        });
-        event.push(Value::kv("_x", xid));
-        self.send_encrypted_opack(&Value::Dict(event)).await
+        let event = self.event(identifier, xid, content);
+        self.send_messages(&[event]).await
     }
 
     pub(crate) async fn handle_frame(
@@ -902,15 +962,15 @@ impl CompanionSession {
         }
         // Rapport combines the receiver and controller's 32-bit session IDs.
         // Ignore a late stop from an older UI on the same encrypted socket.
-        match (
-            self.client_session_id,
-            content.get("_sid").and_then(Value::as_int),
-        ) {
-            (Some(client), Some(id)) if id >> 32 == u64::from(self.remote_session_id) => {
-                id as u32 != client
-            }
-            _ => false,
-        }
+        let Some(id) = content.get("_sid").and_then(Value::as_int) else {
+            return false;
+        };
+        let receiver = (id >> 32) as u32;
+        receiver != 0
+            && (receiver != self.remote_session_id
+                || self
+                    .client_session_id
+                    .is_some_and(|client| client != id as u32))
     }
 
     async fn handle_control(&mut self, data: &Value) -> Result<()> {
@@ -919,11 +979,15 @@ impl CompanionSession {
             Some(2) => false,
             _ => return Ok(()),
         };
-        self.current_identifier = data
+        let identifier = data
             .get("_i")
             .and_then(Value::as_str)
-            .or_else(|| data.get("model").and_then(Value::as_str))
-            .map(str::to_owned);
+            .or_else(|| data.get("model").and_then(Value::as_str));
+        let result_type = match identifier {
+            Some("_systemInfo" | "SystemInfo" | "_sessionStart" | "_sessionStop") => None,
+            Some("FetchLaunchableApplicationsEvent") => Some(2),
+            _ => Some(0),
+        };
         let xid = data.get("_x").filter(|id| id.as_int().is_some());
         let content = data.get("_c").unwrap_or(&Value::Null);
 
@@ -936,16 +1000,16 @@ impl CompanionSession {
                 self.park();
             }
             if matches!(
-                self.current_identifier.as_deref(),
+                identifier,
                 Some("_tiC" | "_mcc" | "MediaControlCommand" | "ToggleCaptions")
             ) {
                 if !is_event {
-                    self.send_response(xid, None, 0).await?;
+                    self.send_response(xid, None, result_type).await?;
                 }
                 return Ok(());
             }
         }
-        match self.current_identifier.as_deref() {
+        match identifier {
             Some("_sessionStart") => {
                 if content
                     .get("_srvT")
@@ -954,10 +1018,23 @@ impl CompanionSession {
                     if !self.claim_remote(true) {
                         return Ok(());
                     }
-                    self.client_session_id = content
+                    let next = content
                         .get("_sid")
                         .and_then(Value::as_int)
                         .and_then(|id| u32::try_from(id).ok());
+                    if matches!((self.client_session_id, next), (Some(old), Some(new)) if old != new)
+                    {
+                        // Keep the subscription, but retire the previous UI's
+                        // field UUID, composition, gestures and held buttons.
+                        let had_focus = self.keyboard.is_some();
+                        self.reset_input();
+                        if had_focus {
+                            self.send_event("_tiStopped", None, None).await?;
+                        }
+                        self.pairing
+                            .milestone(self.connection_number, "Remote session changed");
+                    }
+                    self.client_session_id = next.or(self.client_session_id);
                     self.start_remote();
                     self.reset_buttons();
                 }
@@ -967,7 +1044,7 @@ impl CompanionSession {
                         "_sid",
                         Value::Int(self.remote_session_id.into()),
                     )])),
-                    0,
+                    result_type,
                 )
                 .await?;
             }
@@ -981,37 +1058,28 @@ impl CompanionSession {
                     .get("ProtocolVersionKey")
                     .and_then(Value::as_str)
                     .unwrap_or("1.2");
-                self.send_response(
-                    xid,
-                    Some(Value::dict(vec![Value::kv(
-                        "ProtocolVersionKey",
-                        Value::str(version),
-                    )])),
-                    0,
-                )
-                .await?;
-                self.send_media_state(None).await?;
+                let content =
+                    Value::dict(vec![Value::kv("ProtocolVersionKey", Value::str(version))]);
+                let response = Self::response(xid, Some(content), result_type);
+                let [status, flags] = self.media_events(None);
+                self.send_messages(&[response, status, flags]).await?;
                 if self.playback.is_some() {
                     self.send_now_playing().await?;
                 }
             }
             Some("_sessionStop" | "TVRCSessionStop" | "_touchStop" | "HIDTouchStop") => {
-                if self.current_identifier.as_deref() == Some("_sessionStop")
-                    && self.is_other_session(content)
-                {
+                if identifier == Some("_sessionStop") && self.is_other_session(content) {
                     if !is_event {
-                        self.send_response(xid, None, 0).await?;
+                        self.send_response(xid, None, result_type).await?;
                     }
                     return Ok(());
                 }
                 self.clear_touch();
-                if matches!(
-                    self.current_identifier.as_deref(),
-                    Some("_sessionStop" | "TVRCSessionStop")
-                ) {
+                if matches!(identifier, Some("_sessionStop" | "TVRCSessionStop")) {
                     // Closing the TVRC UI leaves the Rapport RTI subscription
                     // available when the same verified connection reopens.
-                    if self.current_identifier.as_deref() == Some("_sessionStop") {
+                    if identifier == Some("_sessionStop") {
+                        self.client_session_id = None;
                         self.keyboard_subscribed = false;
                     }
                     let had_focus = self.keyboard.is_some();
@@ -1025,15 +1093,14 @@ impl CompanionSession {
                     }
                     self.pairing.set_connection_status("iPhone remote closed");
                 }
-                self.send_response(xid, None, 0).await?;
+                self.send_response(xid, None, result_type).await?;
             }
             Some("_touchStart" | "HIDTouchStart") => {
-                let (key, width, height) =
-                    if self.current_identifier.as_deref() == Some("HIDTouchStart") {
-                        ("Identifier", "Width", "Height")
-                    } else {
-                        ("_i", "_width", "_height")
-                    };
+                let (key, width, height) = if identifier == Some("HIDTouchStart") {
+                    ("Identifier", "Width", "Height")
+                } else {
+                    ("_i", "_width", "_height")
+                };
                 self.clear_touch();
                 let size = |key| {
                     content
@@ -1047,33 +1114,28 @@ impl CompanionSession {
                 self.send_response(
                     xid,
                     Some(Value::dict(vec![Value::kv(key, Value::Int(1))])),
-                    0,
+                    result_type,
                 )
                 .await?;
             }
             Some("_hidC" | "HIDCommand") => {
-                let accepted = self.claim_remote(false);
                 if !is_event {
-                    self.send_response(xid, None, 0).await?;
+                    self.send_response(xid, None, result_type).await?;
                 }
-                if accepted {
-                    self.handle_hid_command(content, xid).await?;
-                }
+                self.handle_hid_command(content, xid, identifier == Some("HIDCommand"))
+                    .await?;
             }
             Some("_hidT" | "HIDTouch") => {
-                let accepted = self.claim_remote(false);
-                let modern = self.current_identifier.as_deref() == Some("HIDTouch");
-                if accepted {
-                    self.handle_touch(content, modern);
-                }
+                let modern = identifier == Some("HIDTouch");
+                self.handle_touch(content, modern);
                 if !is_event {
-                    self.send_response(xid, None, 0).await?;
+                    self.send_response(xid, None, result_type).await?;
                 }
             }
             Some("_interest") => {
                 // Rapport also sends subscriptions as events, which have no reply.
                 if !is_event {
-                    self.send_response(xid, None, 0).await?;
+                    self.send_response(xid, None, result_type).await?;
                 }
                 if let Some(Value::Array(events)) = content.get("_regEvents") {
                     for event in events.iter().filter_map(Value::as_str) {
@@ -1082,7 +1144,10 @@ impl CompanionSession {
                                 self.send_event(event, None, Some(self.media_flags()))
                                     .await?
                             }
-                            "_iMC" => self.send_legacy_media_flags(None).await?,
+                            "_iMC" => {
+                                self.send_event(event, None, Some(self.legacy_media_flags()))
+                                    .await?
+                            }
                             "SupportedActions" => self.guide_requested = true,
                             "NowPlayingInfo" => self.send_now_playing().await?,
                             "SystemStatus" | "TVSystemStatus" => {
@@ -1099,18 +1164,22 @@ impl CompanionSession {
                     && xid
                         .and_then(Value::as_int)
                         .is_some_and(|xid| xid & 0x8000_0000 != 0);
-                self.send_response(xid, Some(self.system_info()), 0).await?;
+                let messages = [
+                    Self::response(xid, Some(self.system_info()), result_type),
+                    self.event("SystemStatus", None, Some(awake())),
+                    self.event("TVSystemStatus", None, Some(awake())),
+                ];
+                self.send_messages(&messages).await?;
                 self.pairing
                     .milestone(self.connection_number, "Device info sent");
-                self.send_event("SystemStatus", None, Some(awake())).await?;
-                self.send_event("TVSystemStatus", None, Some(awake()))
-                    .await?;
             }
-            Some("FetchAttentionState") => self.send_response(xid, Some(awake()), 0).await?,
+            Some("FetchAttentionState") => {
+                self.send_response(xid, Some(awake()), result_type).await?
+            }
             Some("FetchSupportedActionsEvent") => {
                 self.guide_requested = true;
                 if !is_event && xid.is_some() {
-                    self.send_response(xid, None, 0).await?;
+                    self.send_response(xid, None, result_type).await?;
                 }
                 // An earlier request is fulfilled by the next player poll
                 // after interaction. Never send a negative capability at startup.
@@ -1119,23 +1188,30 @@ impl CompanionSession {
                 }
             }
             Some("FetchMediaControlStatus") => {
-                self.send_response(xid, Some(self.media_flags()), 0).await?
+                self.send_response(xid, Some(self.media_flags()), result_type)
+                    .await?
             }
             Some("FetchCurrentNowPlayingInfoEvent") => {
                 if !is_event {
-                    self.send_response(xid, None, 0).await?;
+                    self.send_response(xid, None, result_type).await?;
                 }
                 self.send_media_state(None).await?;
                 self.send_now_playing().await?;
             }
             Some("MediaControlCommand" | "_mcc") => {
-                self.handle_media_control(xid, content, is_event).await?
+                self.handle_media_control(
+                    xid,
+                    content,
+                    is_event,
+                    identifier == Some("MediaControlCommand"),
+                )
+                .await?
             }
             Some("ToggleCaptions") => {
                 let action = caption_action(content).unwrap_or(PlaybackAction::ToggleCaptions);
                 self.queue_playback_action(action, None);
                 if !is_event {
-                    self.send_response(xid, None, 0).await?;
+                    self.send_response(xid, None, result_type).await?;
                 }
             }
             Some("_tiStart") => {
@@ -1166,7 +1242,7 @@ impl CompanionSession {
                             .keyboard_focuses
                             .fetch_add(1, Ordering::Relaxed);
                     }
-                    self.send_response(xid, payload, 0).await?;
+                    self.send_response(xid, payload, result_type).await?;
                 }
                 self.keyboard_edit_scope = Some(
                     self.keyboard
@@ -1179,16 +1255,17 @@ impl CompanionSession {
             Some("_tiStop") => {
                 self.keyboard_subscribed = false;
                 self.keyboard_probes = JoinSet::new();
+                self.next_keyboard_probe = Instant::now();
                 self.keyboard_edit_scope = None;
                 self.update_keyboard(None);
                 if !is_event {
-                    self.send_response(xid, None, 0).await?;
+                    self.send_response(xid, None, result_type).await?;
                 }
             }
             Some("_tiC") => {
                 self.type_text(content, data).await;
                 if !is_event {
-                    self.send_response(xid, None, 0).await?;
+                    self.send_response(xid, None, result_type).await?;
                 }
             }
             Some("FetchLaunchableApplicationsEvent") => {
@@ -1198,19 +1275,21 @@ impl CompanionSession {
                         Value::kv("AppCountKey", Value::Int(0)),
                         Value::kv("AppInfos", Value::dict(vec![])),
                     ])),
-                    2,
+                    result_type,
                 )
                 .await?;
             }
             // Keep FetchUpNextInfoEvent on the 2.19 empty reply path.
-            _ if xid.is_some() && !is_event => self.send_response(xid, None, 0).await?,
+            _ if xid.is_some() && !is_event => self.send_response(xid, None, result_type).await?,
             _ => {}
         }
         Ok(())
     }
 
     pub(crate) fn watches_keyboard_focus(&self) -> bool {
-        self.keyboard_subscribed && self.remote != RemoteState::Closed
+        self.keyboard_subscribed
+            && self.remote != RemoteState::Closed
+            && self.input.keyboard_enabled()
     }
 
     pub(crate) fn watches_playback(&self) -> bool {
@@ -1278,20 +1357,26 @@ impl CompanionSession {
         Ok(())
     }
 
-    fn queue_media_command(&mut self, command: MediaCommand, seek: Option<Weak<()>>) {
+    fn queue_media_command(&mut self, command: MediaCommand, seek: Option<Weak<()>>) -> bool {
         let expires = Instant::now()
             + if seek.is_some() {
                 Duration::from_millis(500)
             } else {
-                Duration::from_secs(2)
+                MEDIA_LIFETIME
             };
         let queue = self.media_commands.get_or_insert_with(|| {
             MediaCommands::start(
                 self.input.clone(),
                 Arc::downgrade(&self.pairing),
                 self.connection_number,
+                self.role.clone(),
             )
         });
+        let is_input = !matches!(command, MediaCommand::ReadVolume(_));
+        let next_volume = match &command {
+            MediaCommand::SetVolume(pending) => Some(pending.clone()),
+            _ => None,
+        };
         // Under sustained stalls, bound the pending work and avoid replaying
         // old presses once the browser starts responding again.
         if queue
@@ -1301,10 +1386,35 @@ impl CompanionSession {
                 expires,
                 seek,
             })
-            .is_ok()
+            .is_err()
         {
+            return false;
+        }
+        queue.pending_volume = next_volume;
+        if is_input && self.remote_started() {
             self.record_input();
         }
+        true
+    }
+
+    fn queue_volume(&mut self, level: f64) -> bool {
+        let update = (level, Instant::now() + MEDIA_LIFETIME);
+        // A fast slider can outrun the OS mixer. Replace only an unconsumed
+        // adjacent value, never a value before a read, a mute or another key.
+        if let Some(slot) = self
+            .media_commands
+            .as_ref()
+            .and_then(|queue| queue.pending_volume.as_ref())
+        {
+            if let Some(pending) = slot.lock().unwrap().as_mut() {
+                *pending = update;
+                return true;
+            }
+        }
+        self.queue_media_command(
+            MediaCommand::SetVolume(Arc::new(Mutex::new(Some(update)))),
+            None,
+        )
     }
 
     fn queue_playback_action(&mut self, action: PlaybackAction, seek: Option<Weak<()>>) {
@@ -1361,14 +1471,21 @@ impl CompanionSession {
             if let Some(keyboard) = &self.keyboard {
                 fields.insert(
                     (controller, keyboard.id),
-                    KeyboardField::new(keyboard.field),
+                    (self.role.clone(), KeyboardField::new(keyboard.field)),
                 );
             }
         }
     }
 
+    pub(crate) fn keyboard_deadline(&self) -> Option<Instant> {
+        (self.watches_keyboard_focus() && !self.has_keyboard_probe())
+            .then_some(self.next_keyboard_probe)
+    }
+
     pub(crate) fn queue_keyboard_probe(&mut self) {
         if self.keyboard_probes.is_empty() {
+            // An inline _tiStart query counts as the first focus check.
+            self.next_keyboard_probe = Instant::now() + Duration::from_millis(250);
             let input = self.input.clone();
             self.keyboard_probes
                 .spawn_blocking(move || input.focused_text_field());
@@ -1473,12 +1590,17 @@ impl CompanionSession {
         // supplies the UUID explicitly.
         let pairing = self.pairing.clone();
         let input = self.input.clone();
+        let sender = self.role.clone();
         let applied = tokio::task::spawn_blocking(move || {
             let (field, keystrokes) = {
                 let mut fields = pairing.keyboard_fields.lock().unwrap();
-                let Some(field) = fields.get_mut(&(controller, target)) else {
+                let Some((owner, field)) = fields.get_mut(&(controller, target)) else {
                     return false;
                 };
+                // A handover changes roles before the old task can run park().
+                if !can_deliver(&sender) || !can_deliver(owner) {
+                    return false;
+                }
                 pairing
                     .diagnostics
                     .keyboard_matched
@@ -1533,8 +1655,13 @@ impl CompanionSession {
         Value::dict(fields)
     }
 
-    async fn handle_hid_command(&mut self, content: &Value, xid: Option<&Value>) -> Result<()> {
-        let (command_key, state_key) = if self.current_identifier.as_deref() == Some("HIDCommand") {
+    async fn handle_hid_command(
+        &mut self,
+        content: &Value,
+        xid: Option<&Value>,
+        modern: bool,
+    ) -> Result<()> {
+        let (command_key, state_key) = if modern {
             ("HIDCommand", "HIDButtonState")
         } else {
             ("_hidC", "_hBtS")
@@ -1546,9 +1673,18 @@ impl CompanionSession {
         else {
             return Ok(());
         };
-        match content.get(state_key).and_then(Value::as_int) {
+        // These TV system actions have no desktop binding. A background
+        // wake notification alone must not take ownership of Remote.
+        let state = content.get(state_key).and_then(Value::as_int);
+        if matches!(button, "siri" | "screensaver" | "sleep" | "wake" | "power") {
+            if state == Some(2) && *self.role.borrow() == Role::Active {
+                self.input.button(button);
+            }
+            return Ok(());
+        }
+        match state {
             Some(1) if button == "select" && self.mode == TrackpadMode::Mouse => {
-                if self.touch.is_none() {
+                if self.touch.is_none() && self.claim_remote(false) {
                     let started = Instant::now();
                     let count = self.click_count(TapTime {
                         received: started,
@@ -1560,7 +1696,7 @@ impl CompanionSession {
                 }
                 return Ok(());
             }
-            Some(2) => {}
+            Some(2) if self.claim_remote(false) => {}
             _ => return Ok(()),
         }
         self.user_interacted = true;
@@ -1603,8 +1739,12 @@ impl CompanionSession {
             if self.playback.is_some_and(|p| p.library_available) {
                 self.queue_playback_action(PlaybackAction::OpenLibrary, None);
             }
-        } else if matches!(button, "play_pause" | "home") && self.input.playback_enabled() {
-            self.queue_media_command(MediaCommand::Button(button), None);
+        } else if matches!(button, "volume_up" | "volume_down" | "mute")
+            || matches!(button, "play_pause" | "home") && self.input.playback_enabled()
+        {
+            if !self.queue_media_command(MediaCommand::Button(button), None) {
+                return Ok(());
+            }
         } else {
             self.input.button(button);
         }
@@ -1629,13 +1769,22 @@ impl CompanionSession {
     }
 
     async fn send_media_state(&mut self, xid: Option<&Value>) -> Result<()> {
-        let mut status = self.media_flags();
-        if let Value::Dict(entries) = &mut status {
-            entries.push(Value::kv("Muted", Value::Bool(self.muted)));
-        }
-        self.send_event("MediaControlStatus", xid, Some(status))
-            .await?;
-        self.send_legacy_media_flags(xid).await
+        let events = self.media_events(xid);
+        self.send_messages(&events).await
+    }
+
+    fn media_events(&mut self, xid: Option<&Value>) -> [Value; 2] {
+        let status = Value::dict(vec![
+            Value::kv(
+                "MediaControlFlags",
+                Value::Int(remote_media::flags(self.advertised)),
+            ),
+            Value::kv("Muted", Value::Bool(self.muted)),
+        ]);
+        [
+            self.event("MediaControlStatus", xid, Some(status)),
+            self.event("_iMC", xid, Some(self.legacy_media_flags())),
+        ]
     }
 
     fn reset_buttons(&mut self) {
@@ -1657,16 +1806,11 @@ impl CompanionSession {
         )])
     }
 
-    async fn send_legacy_media_flags(&mut self, xid: Option<&Value>) -> Result<()> {
-        self.send_event(
-            "_iMC",
-            xid,
-            Some(Value::dict(vec![Value::kv(
-                "_mcF",
-                Value::Int(remote_media::flags(self.advertised)),
-            )])),
-        )
-        .await
+    fn legacy_media_flags(&self) -> Value {
+        Value::dict(vec![Value::kv(
+            "_mcF",
+            Value::Int(remote_media::flags(self.advertised)),
+        )])
     }
 
     async fn send_now_playing(&mut self) -> Result<()> {
@@ -1683,12 +1827,9 @@ impl CompanionSession {
         xid: Option<&Value>,
         content: &Value,
         is_event: bool,
+        modern: bool,
     ) -> Result<()> {
-        let volume_key = if self.current_identifier.as_deref() == Some("MediaControlCommand") {
-            "MessageKeyVolume"
-        } else {
-            "_vol"
-        };
+        let volume_key = if modern { "MessageKeyVolume" } else { "_vol" };
         let command = content
             .get("MediaControlCommand")
             .or_else(|| content.get("_mcc"))
@@ -1711,17 +1852,15 @@ impl CompanionSession {
                 self.queue_playback_action(PlaybackAction::SkipIntro, None);
                 None
             }
-            Some(5) => {
-                let input = self.input.clone();
-                let volume = tokio::time::timeout(
-                    Duration::from_millis(100),
-                    tokio::task::spawn_blocking(move || input.volume()),
-                )
-                .await
-                .ok()
-                .and_then(|result| result.ok())
-                .flatten()
-                .unwrap_or(if self.muted { 0.0 } else { self.volume });
+            Some(5) if !is_event => {
+                let (reply, result) = tokio::sync::oneshot::channel();
+                self.queue_media_command(MediaCommand::ReadVolume(reply), None);
+                let volume = tokio::time::timeout(Duration::from_millis(100), result)
+                    .await
+                    .ok()
+                    .and_then(|result| result.ok())
+                    .flatten()
+                    .unwrap_or(if self.muted { 0.0 } else { self.volume });
                 Some(Value::dict(vec![Value::kv(
                     volume_key,
                     Value::Double(volume),
@@ -1734,10 +1873,11 @@ impl CompanionSession {
                     .and_then(Value::as_float)
                     .filter(|v| v.is_finite())
                 {
-                    self.volume = volume.clamp(0.0, 1.0);
-                    self.muted = false;
-                    self.record_input();
-                    self.input.set_volume(self.volume);
+                    let volume = volume.clamp(0.0, 1.0);
+                    if self.queue_volume(volume) {
+                        self.volume = volume;
+                        self.muted = false;
+                    }
                 }
                 None
             }
@@ -1798,7 +1938,7 @@ impl CompanionSession {
             _ => None,
         };
         if !is_event {
-            self.send_response(xid, response, 0).await?;
+            self.send_response(xid, response, Some(0)).await?;
         }
         Ok(())
     }
@@ -1827,16 +1967,22 @@ impl CompanionSession {
     // Keep the cipher and its nonces intact. A parked socket cannot keep
     // dragging, seek in the background or retain a live keyboard field.
     pub(crate) fn park(&mut self) {
-        self.clear_touch();
-        self.keyboard_probes = JoinSet::new();
+        self.reset_input();
         self.playback = None;
         self.reset_buttons();
-        self.seek_hold = None;
-        self.media_commands = None;
-        self.keyboard_edit_scope = None;
-        self.update_keyboard(None);
         self.stop_remote();
         self.remote = RemoteState::Closed;
+    }
+
+    fn reset_input(&mut self) {
+        self.keyboard_probes = JoinSet::new();
+        self.next_keyboard_probe = Instant::now();
+        self.keyboard_edit_scope = None;
+        self.focus_missing = false;
+        self.update_keyboard(None);
+        self.clear_touch();
+        self.seek_hold = None;
+        self.media_commands = None;
         self.last_click = None;
         self.suppress_select_until = None;
     }
@@ -2031,6 +2177,10 @@ impl CompanionSession {
         let Some(point) = point else {
             return;
         };
+        // A late move or lift cannot begin a gesture or own the next UI.
+        if (phase != TouchPhase::Began && self.touch.is_none()) || !self.claim_remote(false) {
+            return;
+        }
         self.record_input();
         let (x, y) = point;
         let now = Instant::now();
@@ -2212,12 +2362,14 @@ impl CompanionSession {
 
 impl Drop for CompanionSession {
     fn drop(&mut self) {
+        // Blocking workers can still hold a role after an unexpected EOF.
+        let previous = self.role.send_replace(Role::Retired);
         // A clean stop clears the offer. A handover parks the old socket.
         // If the active client vanishes just after new buttons, fail closed
         // so the next connection will not immediately repeat the experiment.
         if let Some((sent, selected)) = self.button_offer {
             if sent.elapsed() <= BUTTON_DISCONNECT_WINDOW
-                && *self.role.borrow() == Role::Active
+                && previous == Role::Active
                 && !*self.pairing.suspended.borrow()
             {
                 self.pairing.pause_buttons(self.connection_number, selected);
@@ -2281,7 +2433,7 @@ fn awake() -> Value {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::sync::{mpsc as blocking, Mutex};
+    use std::sync::mpsc as blocking;
     use tokio::net::{TcpListener, TcpStream};
     use tokio::time::timeout;
 
@@ -2381,6 +2533,380 @@ mod tests {
         }
     }
 
+    #[test]
+    fn replacing_a_session_discards_media_already_submitted_to_the_blocking_pool() {
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .max_blocking_threads(1)
+            .enable_time()
+            .build()
+            .unwrap();
+        runtime.block_on(async {
+            let (received, mut events) = mpsc::unbounded_channel();
+            let directory = tempfile::tempdir().unwrap();
+            let (mut session, _) = CompanionSession::new(
+                tokio::io::sink(),
+                Arc::new(SlowPlayback {
+                    received,
+                    resume: Mutex::new(blocking::channel().1),
+                }),
+                Arc::new(PairingState::open(directory.path()).unwrap()),
+                "test".into(),
+                TrackpadMode::Mouse,
+                Endpoint::Direct(None),
+            );
+            session.register_controller([1; 32]);
+            assert!(session.claim_remote(true));
+            let (release, gate) = blocking::channel();
+            let wait = Duration::from_secs(2);
+            tokio::task::spawn_blocking(move || gate.recv_timeout(wait).unwrap());
+            assert!(session.queue_media_command(MediaCommand::Button("mute"), None));
+            let sender = &session.media_commands.as_ref().unwrap().sender;
+            timeout(wait, async {
+                while sender.capacity() < sender.max_capacity() {
+                    tokio::task::yield_now().await;
+                }
+            })
+            .await
+            .unwrap();
+            session.reset_input();
+            // Keep the async scheduler stopped until the blocking worker
+            // drains the previous queue. The socket itself stays active.
+            let (done, drained) = blocking::channel();
+            tokio::task::spawn_blocking(move || done.send(()).unwrap());
+            release.send(()).unwrap();
+            drained.recv_timeout(wait).unwrap();
+            assert!(
+                events.try_recv().is_err(),
+                "old media command was delivered"
+            );
+            assert!(session.queue_media_command(MediaCommand::Button("mute"), None));
+            assert_eq!(timeout(wait, events.recv()).await.unwrap(), Some("button"));
+        });
+    }
+
+    #[tokio::test]
+    async fn volume_writes_preserve_the_last_slider_value_and_do_not_block_motion() {
+        struct Volume {
+            log: mpsc::UnboundedSender<String>,
+            resume: Mutex<blocking::Receiver<()>>,
+        }
+        impl RemoteInput for Volume {
+            fn button(&self, name: &str) {
+                self.log.send(name.to_owned()).unwrap();
+            }
+            fn move_pointer(&self, _: f64, _: f64) {
+                self.button("motion");
+            }
+            fn click(&self) {}
+            fn playback_enabled(&self) -> bool {
+                true
+            }
+            fn volume(&self) -> Option<f64> {
+                self.button("read");
+                Some(0.3)
+            }
+            fn set_volume(&self, value: f64) {
+                self.button(&format!("{value}"));
+                if value == 0.25 {
+                    self.resume
+                        .lock()
+                        .unwrap()
+                        .recv_timeout(Duration::from_secs(1))
+                        .expect("a blocked volume write stalled input");
+                }
+            }
+        }
+        let directory = tempfile::tempdir().unwrap();
+        let pairing = Arc::new(PairingState::open(directory.path()).unwrap());
+        let (resume, gate) = blocking::channel();
+        let (log, mut events) = mpsc::unbounded_channel();
+        let (mut session, _changes) = CompanionSession::new(
+            tokio::io::sink(),
+            Arc::new(Volume {
+                log,
+                resume: Mutex::new(gate),
+            }),
+            pairing,
+            "test".into(),
+            TrackpadMode::Mouse,
+            Endpoint::Direct(None),
+        );
+        session.register_controller([1; 32]);
+        session.cipher = Some(CompanionCipher::new(&[0; 32], &[0; 32], 12).unwrap());
+        let volume = |value| {
+            Value::dict(vec![
+                Value::kv("_mcc", Value::Int(6)),
+                Value::kv("_vol", Value::Double(value)),
+            ])
+        };
+        let read = Value::dict(vec![Value::kv("_mcc", Value::Int(5))]);
+        session
+            .handle_media_control(None, &read, false, false)
+            .await
+            .unwrap();
+        assert!(!session.remote_started());
+        assert_eq!(
+            timeout(Duration::from_secs(1), events.recv())
+                .await
+                .unwrap()
+                .as_deref(),
+            Some("read")
+        );
+        session
+            .handle_media_control(None, &volume(0.25), true, false)
+            .await
+            .unwrap();
+        assert_eq!(
+            timeout(Duration::from_secs(1), events.recv())
+                .await
+                .unwrap()
+                .as_deref(),
+            Some("0.25")
+        );
+        assert!(!session.remote_started());
+        assert!(!session.watches_playback());
+        for n in 0..=100 {
+            session
+                .handle_media_control(None, &volume(0.5 + f64::from(n) / 400.0), true, false)
+                .await
+                .unwrap();
+        }
+        session
+            .handle_hid_command(
+                &Value::dict(vec![
+                    Value::kv("HIDCommand", Value::Int(18)),
+                    Value::kv("HIDButtonState", Value::Int(2)),
+                ]),
+                None,
+                true,
+            )
+            .await
+            .unwrap();
+        for (phase, x) in [(1, 100), (2, 200)] {
+            session.handle_touch(
+                &Value::dict(vec![
+                    Value::kv("TouchPhase", Value::Int(phase)),
+                    Value::kv("CoordinateX", Value::Int(x)),
+                    Value::kv("CoordinateY", Value::Int(100)),
+                ]),
+                true,
+            );
+        }
+        assert!(session.remote_started());
+        assert!(session.watches_playback());
+        assert_eq!(events.try_recv().unwrap(), "motion");
+        resume.send(()).unwrap();
+        session
+            .handle_media_control(None, &read, true, false)
+            .await
+            .unwrap();
+        session
+            .handle_media_control(None, &read, false, false)
+            .await
+            .unwrap();
+        for expected in ["0.75", "mute", "read"] {
+            assert_eq!(
+                timeout(Duration::from_secs(1), events.recv())
+                    .await
+                    .unwrap()
+                    .as_deref(),
+                Some(expected)
+            );
+        }
+        assert!(events.try_recv().is_err());
+        // Force an expired slider command without sleeping, and fence it
+        // behind a worker-side read to make its completion observable.
+        let queue = session.media_commands.as_mut().unwrap();
+        let slot = Arc::new(Mutex::new(Some((0.1, Instant::now()))));
+        queue.pending_volume = Some(slot.clone());
+        queue
+            .sender
+            .try_send(QueuedMediaCommand {
+                command: MediaCommand::SetVolume(slot),
+                expires: Instant::now(),
+                seek: None,
+            })
+            .unwrap();
+        let (reply, result) = tokio::sync::oneshot::channel();
+        queue
+            .sender
+            .try_send(QueuedMediaCommand {
+                command: MediaCommand::ReadVolume(reply),
+                expires: Instant::now() + Duration::from_secs(1),
+                seek: None,
+            })
+            .unwrap();
+        timeout(Duration::from_secs(1), result)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(events.try_recv().unwrap(), "read");
+        session.queue_volume(0.8);
+        assert_eq!(
+            timeout(Duration::from_secs(1), events.recv())
+                .await
+                .unwrap()
+                .as_deref(),
+            Some("0.8")
+        );
+
+        // Model a saturated worker. A rejected slider change or mute
+        // must not change the fallback reported to Remote.
+        let (sender, _stalled) = mpsc::channel(1);
+        session.media_commands = Some(MediaCommands {
+            pending_volume: None,
+            sender,
+            worker: tokio::spawn(std::future::pending()),
+        });
+        session.queue_media_command(MediaCommand::Button("volume_down"), None);
+        let previous = (session.volume, session.muted);
+        session
+            .handle_media_control(None, &volume(0.1), true, false)
+            .await
+            .unwrap();
+        assert_eq!((session.volume, session.muted), previous);
+        for button in [18, 8, 9] {
+            session
+                .handle_hid_command(
+                    &Value::dict(vec![
+                        Value::kv("HIDCommand", Value::Int(button)),
+                        Value::kv("HIDButtonState", Value::Int(2)),
+                    ]),
+                    None,
+                    true,
+                )
+                .await
+                .unwrap();
+            assert_eq!((session.volume, session.muted), previous);
+        }
+    }
+
+    #[tokio::test]
+    async fn a_backend_without_text_input_acknowledges_rti_without_polling() {
+        struct NoKeyboard;
+        impl RemoteInput for NoKeyboard {
+            fn button(&self, _: &str) {}
+            fn move_pointer(&self, _: f64, _: f64) {}
+            fn click(&self) {}
+            fn keyboard_enabled(&self) -> bool {
+                false
+            }
+        }
+        let directory = tempfile::tempdir().unwrap();
+        let (tx, mut rx) = tokio::io::duplex(512);
+        let (mut session, _changes) = CompanionSession::new(
+            tx,
+            Arc::new(NoKeyboard),
+            Arc::new(PairingState::open(directory.path()).unwrap()),
+            "test".into(),
+            TrackpadMode::Mouse,
+            Endpoint::Direct(None),
+        );
+        session.register_controller([1; 32]);
+        session.cipher = Some(CompanionCipher::new(&[0; 32], &[0; 32], 12).unwrap());
+        session
+            .handle_control(&Value::dict(vec![
+                Value::kv("_i", Value::str("_tiStart")),
+                Value::kv("_t", Value::Int(2)),
+                Value::kv("_x", Value::Int(3)),
+            ]))
+            .await
+            .unwrap();
+        assert!(session.keyboard_deadline().is_none());
+        assert!(!session.has_keyboard_probe());
+        use tokio::io::AsyncReadExt;
+        assert_eq!(
+            timeout(Duration::from_secs(1), rx.read_u8())
+                .await
+                .unwrap()
+                .unwrap(),
+            FrameType::EOpack as u8
+        );
+    }
+
+    #[tokio::test]
+    async fn startup_replies_share_a_write_but_keep_independent_frames() {
+        use std::pin::Pin;
+        use std::task::{Context, Poll};
+
+        #[derive(Clone, Default)]
+        struct Writes(Arc<Mutex<Vec<Vec<u8>>>>);
+        impl AsyncWrite for Writes {
+            fn poll_write(
+                self: Pin<&mut Self>,
+                _: &mut Context<'_>,
+                data: &[u8],
+            ) -> Poll<std::io::Result<usize>> {
+                self.0.lock().unwrap().push(data.to_vec());
+                Poll::Ready(Ok(data.len()))
+            }
+            fn poll_flush(self: Pin<&mut Self>, _: &mut Context<'_>) -> Poll<std::io::Result<()>> {
+                Poll::Ready(Ok(()))
+            }
+            fn poll_shutdown(
+                self: Pin<&mut Self>,
+                _: &mut Context<'_>,
+            ) -> Poll<std::io::Result<()>> {
+                Poll::Ready(Ok(()))
+            }
+        }
+
+        let directory = tempfile::tempdir().unwrap();
+        let writes = Writes::default();
+        let (_resume, paused) = blocking::channel();
+        let (mut session, _changes) = CompanionSession::new(
+            writes.clone(),
+            Arc::new(SlowFocus(Mutex::new(paused))),
+            Arc::new(PairingState::open(directory.path()).unwrap()),
+            "test".into(),
+            TrackpadMode::Mouse,
+            Endpoint::Direct(None),
+        );
+        session.register_controller([1; 32]);
+        session.cipher = Some(CompanionCipher::new(&[0; 32], &[1; 32], 12).unwrap());
+        let mut client = CompanionCipher::new(&[1; 32], &[0; 32], 12).unwrap();
+        session.next_event_id = u32::MAX - 1;
+        let mut event_ids = [0xffff_fffe, 0xffff_ffff, 0x8000_0000, 0x8000_0001].into_iter();
+        for (request, events) in [
+            ("_systemInfo", &["SystemStatus", "TVSystemStatus"][..]),
+            ("TVRCSessionStart", &["MediaControlStatus", "_iMC"]),
+            ("HIDCommand", &[]),
+        ] {
+            session
+                .handle_control(&Value::dict(vec![
+                    Value::kv("_i", Value::str(request)),
+                    Value::kv("_t", Value::Int(2)),
+                    Value::kv("_x", Value::Int(9876)),
+                ]))
+                .await
+                .unwrap();
+            let packets = std::mem::take(&mut *writes.0.lock().unwrap());
+            assert_eq!(packets.len(), 1, "{request}");
+            let mut bytes = packets[0].as_slice();
+            for event in std::iter::once(None).chain(events.iter().copied().map(Some)) {
+                let (header, rest) = bytes.split_at(4);
+                assert_eq!(header[0], FrameType::EOpack as u8);
+                let len = u32::from_be_bytes([0, header[1], header[2], header[3]]) as usize;
+                let (body, next) = rest.split_at(len);
+                let payload = client.decrypt(body, Some(header), None).unwrap();
+                let (message, leftover) = opack::unpack(&payload).unwrap();
+                assert!(leftover.is_empty());
+                assert_eq!(message.get("_i").and_then(Value::as_str), event);
+                let id = message.get("_x").and_then(Value::as_int);
+                let kind = message.get("_t").and_then(Value::as_int);
+                let result = message.get("_rT").and_then(Value::as_int);
+                if event.is_some() {
+                    assert_eq!((id, kind, result), (event_ids.next(), Some(1), None));
+                } else {
+                    assert_eq!((id, kind), (Some(9876), Some(3)));
+                    assert_eq!(result, (request != "_systemInfo").then_some(0));
+                }
+                bytes = next;
+            }
+            assert!(bytes.is_empty());
+        }
+    }
+
     struct SlowFocus(Mutex<blocking::Receiver<()>>);
 
     impl RemoteInput for SlowFocus {
@@ -2393,6 +2919,60 @@ mod tests {
         fn focused_text_field(&self) -> Option<u64> {
             self.0.lock().unwrap().recv().ok().map(|()| 42)
         }
+    }
+
+    #[tokio::test]
+    async fn handover_revokes_keyboard_edits_before_the_old_socket_polls() {
+        use crate::keyed_archive::{dictionary, encode};
+        let directory = tempfile::tempdir().unwrap();
+        let pairing = Arc::new(PairingState::open(directory.path()).unwrap());
+        let open = || {
+            let (mut session, _) = CompanionSession::new(
+                tokio::io::sink(),
+                Arc::new(SlowFocus(Mutex::new(blocking::channel().1))),
+                pairing.clone(),
+                "test".into(),
+                TrackpadMode::Mouse,
+                Endpoint::Direct(None),
+            );
+            session.register_controller([1; 32]);
+            session
+        };
+        let offer = |session: &mut CompanionSession| {
+            session.update_keyboard(Some(42));
+            let id = session.keyboard.as_ref().unwrap().id;
+            let operation = dictionary([
+                ("targetSessionUUID", plist::Value::Data(id.to_vec())),
+                ("insertionText", plist::Value::String("edit".into())),
+            ]);
+            Value::Bytes(encode(
+                "RTIKeyedArchiver",
+                dictionary([("root", operation)]),
+                vec![],
+            ))
+        };
+        let (mut first, mut next) = (open(), open());
+        assert!(first.claim_remote(true));
+        let old = offer(&mut first);
+        let matched = || pairing.diagnostics.keyboard_matched.load(Ordering::Relaxed);
+        next.type_text(&old, &Value::Null).await;
+        assert_eq!(matched(), 1, "a verified preflight can name a live field");
+        assert!(next.claim_remote(true));
+        // A stalled first task has not run park() yet.
+        next.type_text(&old, &Value::Null).await;
+        assert_eq!(matched(), 1, "the old target must be retired immediately");
+        let current = offer(&mut next);
+        first.type_text(&current, &Value::Null).await;
+        assert_eq!(matched(), 1, "a parked sender cannot edit a new field");
+        next.type_text(&current, &Value::Null).await;
+        assert_eq!(matched(), 2);
+
+        // A queued edit may hold a role beyond an abrupt disconnect.
+        let ready = open();
+        let roles = [ready.role.clone(), next.role.clone()];
+        assert!(roles.iter().all(can_deliver));
+        drop((ready, next));
+        assert!(!roles.iter().any(can_deliver));
     }
 
     #[tokio::test]
@@ -2434,6 +3014,22 @@ mod tests {
                 .unwrap();
         }
         session
+            .handle_hid_command(
+                &Value::dict(vec![
+                    Value::kv("HIDCommand", Value::Int(13)),
+                    Value::kv("HIDButtonState", Value::Int(2)),
+                ]),
+                None,
+                true,
+            )
+            .await
+            .unwrap();
+        assert!(
+            !session.user_interacted,
+            "system wake enabled optional media"
+        );
+        assert!(session.remote == RemoteState::Connected);
+        session
             .handle_control(&request("_sessionStop", 4, (45 << 32) | 11))
             .await
             .unwrap();
@@ -2447,7 +3043,14 @@ mod tests {
             pairing.milestone(1, "Verified");
         }
         let report = pairing.connection_report();
-        assert_eq!(report.lines().count(), 13);
+        assert_eq!(
+            report
+                .lines()
+                .filter(|line| line.contains(" ago · #"))
+                .count(),
+            12
+        );
+        assert!(report.contains("Sockets now · 0 active · 0 ready · 1 parked"));
         assert!(!report.contains("private computer name"));
         assert!(!report.contains("Socket opened"));
     }
@@ -2481,6 +3084,7 @@ mod tests {
         .unwrap();
         assert!(session.keyboard.is_none());
         assert!(session.has_keyboard_probe());
+        assert_eq!(session.keyboard_deadline(), None);
 
         resume.send(()).unwrap();
         let focus = timeout(Duration::from_secs(1), session.keyboard_probe_result())
@@ -2583,5 +3187,17 @@ mod tests {
         .await;
         resume.send(()).unwrap();
         expect(&mut events, "button").await;
+
+        // Delay the worker across a handover, before the session task can
+        // observe its new role and drop the queue.
+        event(&mut session, "_mcc", vec![Value::kv("_mcc", Value::Int(8))]).await;
+        expect(&mut events, "seek").await;
+        let (reply, result) = tokio::sync::oneshot::channel();
+        assert!(session.queue_media_command(MediaCommand::Button("mute"), None));
+        assert!(session.queue_media_command(MediaCommand::ReadVolume(reply), None));
+        session.role.send_replace(Role::Parked);
+        resume.send(()).unwrap();
+        let _ = timeout(Duration::from_secs(1), result).await.unwrap();
+        assert!(events.try_recv().is_err(), "stale media command dispatched");
     }
 }

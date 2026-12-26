@@ -3,6 +3,8 @@
 import asyncio
 import base64
 import json
+from io import BytesIO
+from unittest.mock import patch
 from contextlib import contextmanager
 from pathlib import Path
 import plistlib
@@ -12,6 +14,7 @@ import subprocess
 import sys
 from tempfile import TemporaryDirectory
 from threading import Thread
+from time import monotonic
 
 from pyatv import exceptions
 from pyatv.protocols.mrp import messages, protobuf
@@ -145,10 +148,11 @@ def receiver(binary, state, *options, nearby=False, default_network=False):
             output.put(line.strip())
         output.put(None)
 
-    def expect(pattern):
+    def expect(pattern, timeout=10):
+        deadline = monotonic() + timeout
         while True:
             try:
-                line = output.get(timeout=10)
+                line = output.get(timeout=max(0, deadline - monotonic()))
             except Empty as error:
                 raise AssertionError(f"No output matching {pattern}") from error
             assert line is not None, f"Receiver exited before output matching {pattern}"
@@ -161,15 +165,22 @@ def receiver(binary, state, *options, nearby=False, default_network=False):
         match = expect(pattern)
         port = int(match[1])
         expect.ports = match.string
+        expect.pid = process.pid
         yield port, expect
     finally:
         process.terminate()
-        process.wait(timeout=10)
-        process.stdout.close()
+        try:
+            process.wait(timeout=10)
+        except subprocess.TimeoutExpired:
+            process.kill()
+            process.wait()
+            raise
+        finally:
+            process.stdout.close()
 
 
-def protocol(port, credentials=None):
-    connection = CompanionConnection(asyncio.get_running_loop(), "127.0.0.1", port)
+def protocol(port, credentials=None, host="127.0.0.1"):
+    connection = CompanionConnection(asyncio.get_running_loop(), host, port)
     service = ManualService(None, Protocol.Companion, port, {}, credentials=credentials)
     return CompanionProtocol(connection, SRPAuthHandler(), service)
 
@@ -271,9 +282,13 @@ def touch_event(client, phase, **coordinates):
 
 async def exercise_tv_remote(client, expect):
     start = await command(client, "TVRCSessionStart", {"ProtocolVersionKey": "1.2"})
-    assert start["_c"]["ProtocolVersionKey"] == "1.2"
+    assert start["_c"]["ProtocolVersionKey"] == "1.2" and start["_rT"] == 0
     apps = await command(client, "FetchLaunchableApplicationsEvent", {})
-    assert apps["_c"] == {"AppCountKey": 0, "AppInfos": {}}
+    assert apps["_c"] == {"AppCountKey": 0, "AppInfos": {}} and apps["_rT"] == 2
+    for name in ("_systemInfo", "SystemInfo"):
+        assert "_rT" not in await command(client, name, {})
+    for name in ("FetchAttentionState", "UnknownRequest", "FetchUpNextInfoEvent"):
+        assert (await command(client, name, {}))["_rT"] == 0
     start_touch = await command(
         client, "HIDTouchStart", {"Width": 1000, "Height": 1000, "TouchFlags": 0}
     )
@@ -282,8 +297,9 @@ async def exercise_tv_remote(client, expect):
     for phase, x, y in [(1, 350, 340), (2, 394, 355), (3, 433, 380)]:
         touch_event(client, phase, CoordinateX=x, CoordinateY=y)
     await command(client, "FetchAttentionState", {})
-    expect(r"^Received pointer motion \(44.0, 15.0\)$")
-    expect(r"^Received pointer motion \(39.0, 25.0\)$")
+    # An earlier unauthorized input must not have produced any output.
+    assert expect(r"^Received (.*)$")[1] == "pointer motion (44.0, 15.0)"
+    assert expect(r"^Received (.*)$")[1] == "pointer motion (39.0, 25.0)"
 
     touch_event(client, 1, CoordinateX=120, CoordinateY=120)
     touch_event(client, 4)
@@ -300,7 +316,7 @@ async def exercise_tv_remote(client, expect):
         client, "MediaControlCommand", {"MediaControlCommand": 6, "MessageKeyVolume": 0.25}
     )
     volume = await command(client, "MediaControlCommand", {"MediaControlCommand": 5})
-    assert volume["_c"]["MessageKeyVolume"] == 0.25
+    assert volume["_c"]["MessageKeyVolume"] == 0.25 and volume["_rT"] == 0
     legacy = await command(client, "_mcc", {"_mcc": 5})
     assert legacy["_c"]["_vol"] == 0.25
 
@@ -616,6 +632,172 @@ async def exercise_overlapping_start(port, credentials, expect):
     finally:
         standby.stop()
         foreground.stop()
+
+
+async def exercise_late_input(port, credentials, expect):
+    # A parked socket may deliver tail events after its UI closes. An ACK
+    # alone does not prove which socket actually delivered the next input.
+    a, b = protocol(port, credentials), protocol(port, credentials)
+    try:
+        await a.start()
+        await b.start()
+        for name, payload in [
+            ("HIDTouch", {"TouchPhase": 4}),
+            ("HIDTouch", {"TouchPhase": 2, "CoordinateX": 330, "CoordinateY": 400}),
+            ("HIDTouch", {"TouchPhase": 3}),
+            ("_hidT", {"_tPh": 4, "_cx": 100, "_cy": 100}),
+            ("HIDTouch", {"TouchPhase": 1, "CoordinateX": 9000, "CoordinateY": 0}),
+            ("HIDCommand", {"HIDCommand": 4, "HIDButtonState": 1}),
+            ("_hidC", {"_hidC": 65535, "_hBtS": 2}),
+            ("HIDCommand", {"HIDCommand": 13, "HIDButtonState": 2}),
+        ]:
+            await command(a, "TVRCSessionStart", {})
+            await command(a, "TVRCSessionStop", {})
+            await command(a, name, payload)
+            # A paired phone can resume with input alone. A late press on
+            # the old socket must not take control back once B is active.
+            await command(b, "HIDCommand", {"HIDCommand": 4, "HIDButtonState": 2})
+            await command(a, "HIDCommand", {"HIDCommand": 1, "HIDButtonState": 2})
+            assert expect(r"^Received (.*)$")[1] == "button right", (name, payload)
+            await command(b, "TVRCSessionStop", {})
+        touch_event(b, 1, CoordinateX=300, CoordinateY=300)
+        touch_event(b, 2, CoordinateX=400, CoordinateY=325)
+        await command(b, "HIDTouch", {"TouchPhase": 3})
+        assert expect(r"^Received (.*)$")[1] == "pointer motion (100.0, 25.0)"
+    finally:
+        a.stop()
+        b.stop()
+
+
+async def exercise_session_replacement(port, credentials, expect):
+    client = protocol(port, credentials)
+    try:
+        await client.start()
+        for sid in (11, 12):
+            reply = await command(client, "_sessionStart", {"_sid": sid})
+            if sid == 11:
+                touch_event(client, 1, CoordinateX=200, CoordinateY=200)
+        server_sid = reply["_c"]["_sid"]
+        await command(client, "_sessionStop", {"_sid": (server_sid << 32) | 11})
+        await asyncio.sleep(0.6)  # The old hold must not turn into a right-click.
+        await command(client, "HIDCommand", {"HIDCommand": 4, "HIDButtonState": 2})
+        assert expect(r"^Received (.*)$")[1] == "button right"
+        touch_event(client, 1, CoordinateX=200, CoordinateY=200)
+        await command(client, "_sessionStart", {"_sid": 12})  # retransmission
+        await command(client, "_sessionStart", {})  # no new ID to replace 12
+        for stale in [
+            {"_sid": (server_sid << 32) | 11},
+            {"_sid": ((server_sid ^ 0x40000000 or 1) << 32) | 12},
+            {"_srvT": "unrelated.service", "_sid": (server_sid << 32) | 12},
+        ]:
+            assert "_rT" not in await command(client, "_sessionStop", stale)
+        await command(client, "HIDTouch", {
+            "TouchPhase": 2, "CoordinateX": 280, "CoordinateY": 250,
+        })
+        await command(client, "HIDCommand", {"HIDCommand": 4, "HIDButtonState": 2})
+        assert expect(r"^Received (.*)$")[1] == "pointer motion (80.0, 50.0)"
+        assert expect(r"^Received (.*)$")[1] == "button right"
+        await command(client, "_sessionStop", {"_sid": (server_sid << 32) | 12})
+        await command(client, "TVRCSessionStart", {})  # no outer client ID
+        touch_event(client, 1, CoordinateX=200, CoordinateY=200)
+        foreign = ((server_sid ^ 0x40000000 or 1) << 32) | 12
+        await command(client, "_sessionStop", {"_sid": foreign})
+        await command(client, "HIDTouch", {
+            "TouchPhase": 2, "CoordinateX": 280, "CoordinateY": 250,
+        })
+        await command(client, "HIDCommand", {"HIDCommand": 4, "HIDButtonState": 2})
+        assert expect(r"^Received (.*)$")[1] == "pointer motion (80.0, 50.0)"
+        assert expect(r"^Received (.*)$")[1] == "button right"
+    finally:
+        client.stop()
+
+
+async def exercise_keyboard_replacement(port, credentials, expect):
+    client = protocol(port, credentials)
+    try:
+        await client.start()
+        await command(client, "_sessionStart", {"_sid": 101})
+        await command(client, "HIDCommand", {"HIDCommand": 6, "HIDButtonState": 2})
+        expect(r"^Received click$")
+        events = RemoteEvents(client, "_tiStarted", "_tiStopped")
+        first = (await command(client, "_tiStart", {}))["_c"]
+        field = keyboard_id(first or await events.expect("_tiStarted"))
+        await command(client, "_sessionStart", {"_sid": 101})  # retransmission
+        assert keyboard_id((await command(client, "_tiStart", {}))["_c"]) == field
+        keyboard_edit(client, MARKED_WORD)
+        await command(client, "_sessionStart", {"_sid": 102})
+        keyboard_edit(client, get_rti_input_text_payload(field, " "))
+        keyboard_edit(client, SESSION_KEYBOARD_EDIT)
+        await command(client, "HIDCommand", {"HIDCommand": 4, "HIDButtonState": 2})
+        assert expect(r"^Received (.*)$")[1] == "button right"
+        await events.expect("_tiStopped")
+        fresh = keyboard_id(await events.expect("_tiStarted"))
+        assert fresh != field
+        keyboard_edit(client, get_rti_input_text_payload(fresh, "new"))
+        await command(client, "FetchAttentionState", {})
+        assert expect(r"^Received (.*)$")[1] == "keyboard edit (0 backspaces, 0 deletes, 3 characters)"
+    finally:
+        client.stop()
+
+
+async def exercise_drag_handover(port, credentials, expect):
+    old, new = protocol(port, credentials), protocol(port, credentials)
+    try:
+        await old.start()
+        await new.start()
+        await command(old, "TVRCSessionStart", {})
+        for phase in (1, 3, 1):
+            touch_event(old, phase, CoordinateX=200, CoordinateY=200)
+        await command(old, "FetchAttentionState", {})
+        assert expect(r"^Received (.*)$")[1] == "click"
+        assert expect(r"^Received (.*)$")[1] == "drag start"
+
+        # Stall midway through a valid encrypted frame. The new UI must
+        # release the old drag without waiting for the frame deadline.
+        with patch.object(old.connection, "transport", BytesIO()) as buffer:
+            old.connection.send(FrameType.SessionData, b"fragmented")
+            frame = buffer.getvalue()
+        old.connection.transport.write(frame[:6])
+        await asyncio.sleep(0.05)
+        await command(new, "TVRCSessionStart", {})
+        assert expect(r"^Received (.*)$", timeout=1)[1] == "drag end"
+        await command(new, "HIDCommand", {"HIDCommand": 4, "HIDButtonState": 2})
+        assert expect(r"^Received (.*)$")[1] == "button right"
+
+        # Both connections must still have the correct transport counters.
+        old.connection.transport.write(frame[6:])
+        await command(old, "TVRCSessionStart", {})
+        await command(old, "HIDCommand", {"HIDCommand": 1, "HIDButtonState": 2})
+        assert expect(r"^Received (.*)$")[1] == "button up"
+    finally:
+        old.stop()
+        new.stop()
+
+
+async def exercise_interrupted_frames(port, credentials):
+    # Exercise the actual verified transport. A partial header must not
+    # inherit the idle connection lifetime. A fragmented NoOp is still valid.
+    clients = [protocol(port, credentials) for _ in range(4)]
+    try:
+        for client in clients:
+            await client.start()
+        for n, client in enumerate(clients[:3], 1):
+            client.connection.transport.write(b"\x01\x00\x00"[:n])
+        healthy = clients[-1]
+        healthy.connection.transport.write(b"\x01\x00")
+        await asyncio.sleep(0.05)
+        healthy.connection.transport.write(b"\x00\x00")
+        await command(healthy, "FetchAttentionState", {})
+
+        async def closed():
+            while any(c.connection.connected for c in clients[:3]):
+                await asyncio.sleep(0.05)
+
+        await asyncio.wait_for(closed(), 7)
+        await command(healthy, "FetchAttentionState", {})
+    finally:
+        for client in clients:
+            client.stop()
 
 
 async def exercise_background_return(port, credentials, expect):
@@ -1124,9 +1306,44 @@ def check_report(binary, state, listener):
     report = subprocess.check_output(command, text=True, timeout=5)
     assert report.startswith("myRemote ") and "Mouse control · disabled in dry run" in report
     assert f"Socket opened · {listener} listener" in report and "Remote started" in report
+    assert "Sockets now · 1 active · 0 ready · 0 parked" in report
+    assert re.search(r"Last socket → verified \d+ ms · Verified → Remote \d+ ms", report)
+    assert "Verify rejects " in report and "Timeouts before verification " in report
+    assert ("AWDL " in report) == (listener == "Nearby")
     assert "Test phone" not in report and "myRemote smoke test" not in report
     assert "Pairing code" not in report and "127.0.0.1" not in report
     assert subprocess.run(command + ["--forget-phones"], capture_output=True, timeout=5).returncode == 2
+
+
+async def exercise_unauthorized(port, credentials):
+    plaintext = protocol(port)
+    try:
+        await plaintext.start()
+        try:
+            await command(plaintext, "_hidC", {"_hidC": 9, "_hBtS": 2}, FrameType.U_OPACK)
+        except asyncio.TimeoutError:
+            pass
+        else:
+            raise AssertionError("Receiver accepted a plaintext input command")
+    finally:
+        plaintext.stop()
+
+    unknown = credentials.split(":")
+    unknown[1] = "55" * 32  # Replace controller signing key, keep its identifier.
+    client = protocol(port, ":".join(unknown))
+    try:
+        # pyatv 0.18 enables its cipher even after a Pair Verify error reply.
+        await client.start()
+        try:
+            await command(client, "HIDCommand", {"HIDCommand": 9, "HIDButtonState": 2})
+        except (asyncio.TimeoutError, exceptions.ConnectionLostError):
+            pass
+        else:
+            raise AssertionError("Receiver accepted an unverified input command")
+    except exceptions.AuthenticationError:
+        pass
+    finally:
+        client.stop()
 
 
 async def exercise(binary, state):
@@ -1150,35 +1367,6 @@ async def exercise(binary, state):
         second_credentials = await pair(port, pin, allowed=True)
 
     with receiver(binary, state) as (port, expect):
-        plaintext = protocol(port)
-        try:
-            await plaintext.start()
-            try:
-                await command(plaintext, "_hidC", {"_hidC": 9, "_hBtS": 2}, FrameType.U_OPACK)
-            except asyncio.TimeoutError:
-                pass
-            else:
-                raise AssertionError("Receiver accepted a plaintext input command")
-        finally:
-            plaintext.stop()
-
-        unknown = credentials.split(":")
-        unknown[1] = "55" * 32  # Replace controller signing key, keep its identifier.
-        client = protocol(port, ":".join(unknown))
-        try:
-            # pyatv 0.18 enables its cipher even after a Pair Verify error reply.
-            await client.start()
-            try:
-                await command(client, "HIDCommand", {"HIDCommand": 9, "HIDButtonState": 2})
-            except (asyncio.TimeoutError, exceptions.ConnectionLostError):
-                pass
-            else:
-                raise AssertionError("Receiver accepted an unverified input command")
-        except exceptions.AuthenticationError:
-            pass
-        finally:
-            client.stop()
-
         client = protocol(port, credentials)
         try:
             await client.start()
@@ -1187,7 +1375,12 @@ async def exercise(binary, state):
             client._xid |= 0x80000000
             probe = await command(client, "_systemInfo", {"_clFl": 128})
             assert probe["_c"]["_lP"] == port
-            await asyncio.sleep(16)
+            # Keep the probe idle past the unverified deadline while testing
+            # other sockets, using a separate phone's four verified slots.
+            ready_at = monotonic() + 16
+            await exercise_unauthorized(port, credentials)
+            await exercise_interrupted_frames(port, second_credentials)
+            await asyncio.sleep(max(0, ready_at - monotonic()))
             assert await start_remote(client) == (identity, session_id)
             assert identity[1] == identity[2]
             await exercise_tv_remote(client, expect)
@@ -1230,6 +1423,10 @@ async def exercise(binary, state):
 
     with receiver(binary, state, default_network=True) as (port, expect):
         await exercise_reconnect(port, credentials, second_credentials, expect)
+        await exercise_late_input(port, credentials, expect)
+        await exercise_session_replacement(port, credentials, expect)
+        await exercise_drag_handover(port, credentials, expect)
+        await exercise_keyboard_replacement(port, credentials, expect)
         await exercise_prewarmed_connection(port, credentials, expect)
         await exercise_overlapping_start(port, credentials, expect)
         await exercise_background_return(port, credentials, expect)
@@ -1277,6 +1474,8 @@ async def exercise_nearby(binary, state):
 
 
 if __name__ == "__main__":
+    if not __debug__:
+        sys.exit("Enable Python assertions to run this test")
     executable = Path(sys.argv[1]).resolve(strict=True)
     # Resolve the executable before creating a short-lived pairing directory.
     # macOS Unix socket paths are bounded, including for deeply nested builds.

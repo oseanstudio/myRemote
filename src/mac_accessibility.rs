@@ -20,6 +20,7 @@ pub const RELAUNCHED_ENV: &str = "MYREMOTE_ACCESSIBILITY_RELAUNCHED";
 const FAST_WATCH_TIME: Duration = Duration::from_secs(5 * 60);
 const PROBE_INTERVAL: Duration = Duration::from_secs(1);
 const SLOW_PROBE_INTERVAL: Duration = Duration::from_secs(30);
+const GRANTED_PROBE_INTERVAL: Duration = Duration::from_secs(5 * 60);
 const BUNDLE_ID: &str = "com.oseanstudio.myremote";
 const PRIVACY_CHANGED: &CStr = c"com.apple.tcc.access.changed";
 
@@ -130,7 +131,7 @@ pub struct ApprovalWatch {
     wake: Arc<Notify>,
     observed: watch::Receiver<Permission>,
     granted: oneshot::Receiver<Permission>,
-    detected_grant: Option<Permission>,
+    detected_grant: Option<(Permission, Instant)>,
     worker: JoinHandle<()>,
 }
 
@@ -148,23 +149,31 @@ impl ApprovalWatch {
         let mut in_process = progress;
         let worker = runtime.spawn(async move {
             let mut active_until = Instant::now() + FAST_WATCH_TIME;
+            let mut last_probe = None;
             let grant = loop {
                 // This can catch a live grant even if Launch Services is slow or unavailable.
-                if let Some(grant) = in_process.observe(Permission::live()) {
+                let live = Permission::live();
+                if let Some(grant) = in_process.observe(live) {
                     break grant;
                 }
-                match probe_fresh_process(&bundle).await {
-                    Ok(permission) => {
-                        if permission < progress.last {
-                            active_until = Instant::now() + FAST_WATCH_TIME;
+                if progress.needs_fresh_probe(live, last_probe, Instant::now()) {
+                    let result = probe_fresh_process(&bundle).await;
+                    last_probe = result.is_ok().then(Instant::now);
+                    match result {
+                        Ok(permission) => {
+                            if permission < progress.last {
+                                active_until = Instant::now() + FAST_WATCH_TIME;
+                            }
+                            if let Some(grant) = progress.observe(permission) {
+                                break grant;
+                            }
+                            report.send_replace(permission);
                         }
-                        if let Some(grant) = progress.observe(permission) {
-                            break grant;
+                        Err(error) => {
+                            tracing::debug!(
+                                "Could not check Accessibility in a fresh process: {error}"
+                            )
                         }
-                        report.send_replace(permission);
-                    }
-                    Err(error) => {
-                        tracing::debug!("Could not check Accessibility in a fresh process: {error}")
                     }
                 }
                 let interval =
@@ -176,10 +185,13 @@ impl ApprovalWatch {
                 tokio::select! {
                     _ = sleep(interval) => {}
                     _ = worker_wake.notified() => {
+                        last_probe = None;
                         active_until = Instant::now() + FAST_WATCH_TIME;
                     }
                 }
             };
+            // Menu and diagnostics must agree even if relaunch fails.
+            report.send_replace(grant);
             let _ = notify.send(grant);
         });
         Self {
@@ -204,15 +216,22 @@ impl ApprovalWatch {
         self.wake.notify_one();
     }
 
-    pub fn granted(&mut self) -> Option<Permission> {
+    pub fn granted(&mut self, now: Instant) -> Option<Permission> {
         if self.changes.as_ref().is_some_and(PrivacyChanges::changed) {
             // A notification can concern any app. Only a successful probe can trigger a relaunch.
             self.check_now();
         }
         if let Ok(permission) = self.granted.try_recv() {
-            self.detected_grant = Some(permission);
+            self.detected_grant = Some((permission, now));
         }
-        self.detected_grant
+        let (permission, next) = self.detected_grant.as_mut()?;
+        if now < *next {
+            return None;
+        }
+        // Success drops the watch. If the helper could not start, retry
+        // without launching a process on every 250 ms AppKit tick.
+        *next = now + Duration::from_secs(5);
+        Some(*permission)
     }
 }
 
@@ -229,6 +248,19 @@ struct ApprovalProgress {
 }
 
 impl ApprovalProgress {
+    fn needs_fresh_probe(
+        self,
+        live: Permission,
+        last_probe: Option<Instant>,
+        now: Instant,
+    ) -> bool {
+        // The running app and a freshly launched copy can have different grants.
+        // Only back off while both can post events. Privacy changes force a check.
+        live != Permission::PostEvents
+            || self.last != Permission::PostEvents
+            || last_probe.is_none_or(|at| now.duration_since(at) >= GRANTED_PROBE_INTERVAL)
+    }
+
     fn observe(&mut self, permission: Permission) -> Option<Permission> {
         let gained = permission > self.last.max(self.relaunched);
         self.last = permission;
@@ -351,6 +383,28 @@ fn record_release(state_dir: &Path, version: &str) -> io::Result<bool> {
 mod tests {
     use super::*;
 
+    #[tokio::test]
+    async fn a_failed_relaunch_cannot_spawn_a_helper_on_every_menu_tick() {
+        let (tx, granted) = oneshot::channel();
+        let mut watch = ApprovalWatch {
+            changes: None,
+            wake: Arc::new(Notify::new()),
+            observed: watch::channel(Permission::Missing).1,
+            granted,
+            detected_grant: None,
+            worker: tokio::spawn(async {}),
+        };
+        let now = Instant::now();
+        assert_eq!(watch.granted(now), None);
+        tx.send(Permission::PostEvents).unwrap();
+        let attempts: Vec<_> = (0..40)
+            .filter(|i| {
+                watch.granted(now + Duration::from_millis(250 * i)) == Some(Permission::PostEvents)
+            })
+            .collect();
+        assert_eq!(attempts, [0, 20]);
+    }
+
     #[test]
     fn privacy_notification_wakes_a_waiting_check() {
         unsafe extern "C" {
@@ -368,6 +422,39 @@ mod tests {
         while !changes.changed() {
             assert!(Instant::now() < until);
             std::thread::sleep(Duration::from_millis(10));
+        }
+    }
+
+    #[test]
+    fn healthy_permissions_avoid_relaunching_the_probe_on_every_tick() {
+        use Permission::*;
+
+        let mut progress = ApprovalProgress {
+            last: PostEvents,
+            relaunched: Missing,
+        };
+        let start = Instant::now();
+        let mut last_probe = None;
+        let mut probes = 0;
+        for tick in 0..120 {
+            let now = start + SLOW_PROBE_INTERVAL * tick;
+            if progress.needs_fresh_probe(PostEvents, last_probe, now) {
+                probes += 1;
+                last_probe = Some(now);
+            }
+        }
+        assert_eq!(probes, 12);
+        let recent = Some(start);
+        let now = start + PROBE_INTERVAL;
+        assert!(!progress.needs_fresh_probe(PostEvents, recent, now));
+        // Startup, an explicit wake or a failed probe clears the last check.
+        assert!(progress.needs_fresh_probe(PostEvents, None, now));
+        for denied in [Missing, Accessibility] {
+            assert!(progress.needs_fresh_probe(denied, recent, now));
+            assert_eq!(progress.observe(denied), None);
+            assert!(progress.needs_fresh_probe(PostEvents, recent, now));
+            assert!(progress.needs_fresh_probe(denied, recent, now));
+            assert_eq!(progress.observe(PostEvents), Some(PostEvents));
         }
     }
 

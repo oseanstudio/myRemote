@@ -10,7 +10,7 @@ on:
 # Serialize version selection and publication. PR builds never publish.
 concurrency:
   group: myremote-${{ github.event_name == 'push' && 'publish' || github.run_id }}
-  cancel-in-progress: false
+  queue: max
 
 permissions:
   contents: read
@@ -22,6 +22,7 @@ jobs:
     outputs:
       version: ${{ steps.version.outputs.version }}
       version_label: ${{ steps.version.outputs.version_label }}
+      dependencies: ${{ steps.version.outputs.dependencies }}
     steps:
       - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
         with:
@@ -29,17 +30,21 @@ jobs:
           fetch-depth: 0
       - run: python3 tests/check_public_source.py
       - run: python3 tests/release_version.py
+      - run: bash tests/release_publish.sh
       - id: version
         shell: bash
         run: |
           set -euo pipefail
           version=$(python3 -c 'import tomllib; print(tomllib.load(open("Cargo.toml", "rb"))["package"]["version"])')
-          [[ "$version" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]
+          [[ "$version" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]] || exit 1
           if [[ "$GITHUB_EVENT_NAME" == push && "$GITHUB_REF" == refs/heads/main ]]; then
             version=$(python3 packaging/release_version.py select "$version" "$GITHUB_SHA")
           elif [[ "$GITHUB_REF_TYPE" == tag ]]; then
             test "$GITHUB_REF_NAME" = "v$version"
           fi
+          dependencies=$(python3 packaging/release_version.py fingerprint)
+          [[ "$dependencies" =~ ^[a-f0-9]{64}$ ]] || exit 1
+          echo "dependencies=$dependencies" >> "$GITHUB_OUTPUT"
           echo "version=$version" >> "$GITHUB_OUTPUT"
           echo "version_label=${version%.0}" >> "$GITHUB_OUTPUT"
 
@@ -51,8 +56,9 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          - runner: macos-15-intel
+          - runner: macos-15
             package: macOS-Universal
+            target: aarch64-apple-darwin
           - runner: ubuntu-24.04
             package: Linux-x86_64
             architecture: x86_64
@@ -64,6 +70,10 @@ jobs:
             target: x86_64-pc-windows-msvc
     env:
       VERSION: ${{ needs.prepare.outputs.version }}
+      TARGET: ${{ matrix.target }}
+      CARGO_INCREMENTAL: '0'
+      CARGO_PROFILE_TEST_DEBUG: '0'
+      CARGO_PROFILE_DEV_DEBUG: '0'
     steps:
       - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
         with:
@@ -76,32 +86,73 @@ jobs:
           else
             python3 packaging/release_version.py stamp "$VERSION"
           fi
-      - run: rustup update stable
+      - name: Select stable Rust and the native test build
+        id: rust
+        shell: bash
+        run: |
+          set -euo pipefail
+          rustup update stable --no-self-update
+          compiler=$(rustc -Vv | git hash-object --stdin)
+          test -n "$compiler"
+          echo "compiler=$compiler" >> "$GITHUB_OUTPUT"
+          if [[ "$RUNNER_OS" == macOS ]]; then
+            echo 'MACOSX_DEPLOYMENT_TARGET=14.0' >> "$GITHUB_ENV"
+          fi
+          if [[ -n "$TARGET" ]]; then
+            rustup target add "$TARGET"
+            binary=target/$TARGET/release/myremote
+            if [[ "$RUNNER_OS" == Windows ]]; then binary+=.exe; fi
+            echo "BINARY=$binary" >> "$GITHUB_ENV"
+          else
+            echo "BINARY=target/debug/myremote" >> "$GITHUB_ENV"
+          fi
+      - name: Cache locked dependencies on trusted main builds
+        if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+        id: cargo-cache
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          key: cargo-${{ matrix.runner }}-${{ steps.rust.outputs.compiler }}-${{ needs.prepare.outputs.dependencies }}-${{ hashFiles('.github/workflows/build.yml', 'packaging/**/*') }}
+          path: |
+            ~/.cargo/registry/cache
+            ~/.cargo/registry/index
+            ~/.cargo/git/db
+            target/debug
+            target/release
+            target/*/release
       - run: cargo fmt --all -- --check
-      - run: cargo test --locked
+        if: matrix.runner == 'ubuntu-24.04'
+      - name: Run Rust tests and build the receiver
+        shell: bash
+        run: |
+          set -euo pipefail
+          flags=(--locked)
+          if [[ -n "$TARGET" ]]; then flags+=(--release --target "$TARGET"); fi
+          cargo test "${flags[@]}"
+          cargo build "${flags[@]}" --bin myremote
       - name: Resolve myRemote through native Bonjour
         if: runner.os == 'macOS'
-        run: |
-          cargo build --locked
-          python3 tests/bonjour_smoke.py target/debug/myremote
+        run: python3 tests/bonjour_smoke.py "$BINARY"
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        if: runner.os == 'macOS' || runner.os == 'Windows'
+        with:
+          python-version: '3.12'
       - name: Test with an independent Companion client
         if: runner.os == 'macOS' || runner.arch == 'X64'
         shell: bash
         run: |
-          cargo build --locked
-          if [[ "$RUNNER_OS" == "Windows" ]]; then
+          set -euo pipefail
+          if [[ "$RUNNER_OS" == Windows ]]; then
             python -m venv target/interop
             python=target/interop/Scripts/python.exe
-            binary=target/debug/myremote.exe
           else
             python3 -m venv target/interop
             python=target/interop/bin/python
-            binary=target/debug/myremote
           fi
-          "$python" -m pip install pyatv==0.18.0 srptools==1.0.1
-          "$python" tests/companion_smoke.py "$binary"
-          if [[ "$RUNNER_OS" == "macOS" ]]; then
-            "$python" tests/companion_smoke.py "$binary" --nearby
+          "$python" -m pip install --prefer-binary pyatv==0.18.0 srptools==1.0.1
+          "$python" tests/companion_smoke.py "$BINARY"
+          if [[ "$RUNNER_OS" == macOS ]]; then
+            "$python" tests/companion_smoke.py "$BINARY" --nearby
+            "$python" tests/reconnect.py "$BINARY" --nearby --cycles 1000
           fi
       - name: Build a universal macOS DMG
         if: runner.os == 'macOS'
@@ -116,14 +167,9 @@ jobs:
         shell: pwsh
         env:
           PACKAGE: ${{ matrix.package }}
-          TARGET: ${{ matrix.target }}
         run: |
           $ErrorActionPreference = 'Stop'
-          rustup target add $env:TARGET
-          if ($LASTEXITCODE) { exit $LASTEXITCODE }
-          cargo build --locked --release --target $env:TARGET
-          if ($LASTEXITCODE) { exit $LASTEXITCODE }
-          $binary = "target/$env:TARGET/release/myremote.exe"
+          $binary = $env:BINARY
           $version = & $binary --version
           if ($LASTEXITCODE -or $version -ne "myRemote $env:VERSION") { throw 'Unexpected version' }
           New-Item -ItemType Directory -Path dist | Out-Null
@@ -136,7 +182,7 @@ jobs:
           cd dist
           for asset in myRemote-*; do
             digest=$(openssl dgst -sha256 -r "$asset" | awk '{print $1}')
-            [[ "$digest" =~ ^[a-f0-9]{64}$ ]]
+            [[ "$digest" =~ ^[a-f0-9]{64}$ ]] || exit 1
             printf '%s  %s\n' "$digest" "$asset" > "$asset.sha256"
           done
       - uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f # v6
@@ -144,6 +190,20 @@ jobs:
           name: myRemote-${{ matrix.package }}
           path: dist/myRemote-*
           if-no-files-found: error
+
+      - name: Keep application code and test executables out of the dependency cache
+        if: steps.cargo-cache.outcome == 'success' && steps.cargo-cache.outputs.cache-hit != 'true'
+        shell: bash
+        run: |
+          set -euo pipefail
+          if [[ "$RUNNER_OS" == macOS ]]; then
+            cargo clean -p myremote --release --target "$TARGET" --target x86_64-apple-darwin
+          elif [[ "$RUNNER_OS" == Windows ]]; then
+            cargo clean -p myremote --release --target "$TARGET"
+          else
+            cargo clean -p myremote
+            cargo clean -p myremote --release --target ${{ matrix.architecture }}-unknown-linux-musl
+          fi
 
   release:
     if: github.event_name == 'push' && (github.ref == 'refs/heads/main' || startsWith(github.ref, 'refs/tags/v'))
@@ -178,28 +238,54 @@ jobs:
           assets=()
           for package in "${packages[@]}"; do
             test -s "$package"
-            sha256sum --check "$package.sha256"
+            sha256sum "$package" | cmp - "$package.sha256"
             assets+=("$package")
           done
-          if [[ "$GITHUB_REF" == refs/heads/main ]]; then
-            head=$(gh api "repos/$GH_REPO/commits/main" --jq .sha)
-            if [[ "$head" != "$GITHUB_SHA" ]]; then
-              echo "A newer push superseded this release."
-              exit 0
+          # A retry of just the failed release job can reuse old prepare outputs.
+          repo="repos/$GH_REPO"
+          history=$(gh api "$repo/compare/$GITHUB_SHA...main" --jq .status)
+          [[ "$history" == identical || "$history" == ahead ]] || exit 1
+          target=$(gh api "$repo/git/matching-refs/tags/$tag" --jq ".[] | select(.ref == \"refs/tags/$tag\") | .object.sha")
+          if [[ -n "$target" ]]; then
+            test "$(gh api "$repo/commits/refs/tags/$tag" --jq .sha)" = "$GITHUB_SHA"
+          fi
+          published=false
+          draft=false
+          if release=$(gh release view "$tag" --json isDraft,isPrerelease,targetCommitish); then
+            jq -e '.isPrerelease == false' <<< "$release" >/dev/null
+            draft=$(jq -r .isDraft <<< "$release")
+            if [[ "$draft" == true ]]; then
+              test "$(jq -r .targetCommitish <<< "$release")" = "$GITHUB_SHA"
+            else
+              test -n "$target"
+              published=true
             fi
-            target=$(gh api "repos/$GH_REPO/git/matching-refs/tags/$tag" --jq ".[] | select(.ref == \"refs/tags/$tag\") | .object.sha")
-            [[ -z "$target" || "$target" == "$GITHUB_SHA" ]]
           fi
-          if draft=$(gh release view "$tag" --json isDraft --jq .isDraft 2>/dev/null); then
-            if [[ "$draft" == false ]]; then exit 0; fi
-            gh release upload "$tag" "${assets[@]}" --clobber
-          else
-            gh release create "$tag" "${assets[@]}" --target "$GITHUB_SHA" --draft --title "myRemote $VERSION_LABEL" \
-              --notes "Includes a universal macOS DMG (ad-hoc signed), Linux AppImages, and a Windows x64 ZIP. If you are running 0.2.1, download and install this version once to switch to GitHub's built-in asset verification. See the [setup guide](https://github.com/$GH_REPO/blob/$tag/docs/setup.md) for permissions and pairing."
+          if [[ "$published" == false ]]; then
+            latest=$(gh release view --json tagName --jq .tagName)
+            [[ "$latest" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ && "$latest" != "$tag" ]] || exit 1
+            test "$(printf '%s\n' "$latest" "$tag" | sort -V | tail -1)" = "$tag"
+            test "$(gh api "$repo/compare/$latest...$GITHUB_SHA" --jq .status)" = ahead
+            if [[ "$draft" == true ]]; then
+              gh release upload "$tag" "${assets[@]}" --clobber
+            else
+              gh release create "$tag" "${assets[@]}" --target "$GITHUB_SHA" --draft --title "myRemote $VERSION_LABEL" \
+                --notes "Includes a universal macOS DMG (ad-hoc signed), Linux AppImages, and a Windows x64 ZIP. If you are running 0.2.1, download and install this version once to switch to GitHub's built-in asset verification. See the [setup guide](https://github.com/$GH_REPO/blob/$tag/docs/setup.md) for permissions and pairing."
+            fi
           fi
-          uploaded=$(gh release view "$tag" --json assets --jq '.assets[] | [.name, .digest] | @tsv' )
+          # Public releases are immutable here. A rebuild can have new timestamps.
+          uploaded=$(gh release view "$tag" --json assets --jq '.assets[] | select(.state == "uploaded" and .size > 0 and .size <= 104857600) | [.name, .digest] | @tsv')
           for asset in "${assets[@]}"; do
-            digest=$(cut -d ' ' -f 1 "$asset.sha256")
-            grep -Fxq "$asset"$'\t'"sha256:$digest" <<< "$uploaded"
+            digest=$(awk -F '\t' -v name="$asset" '$1 == name {print $2}' <<< "$uploaded")
+            [[ "$digest" =~ ^sha256:[a-f0-9]{64}$ ]] || exit 1
+            if [[ "$published" == false ]]; then
+              test "$digest" = "sha256:$(cut -d ' ' -f 1 "$asset.sha256")"
+            fi
           done
-          gh release edit "$tag" --draft=false --latest
+          if [[ "$published" == false ]]; then
+            gh release edit "$tag" --draft=false --latest
+          fi
+          test "$(gh api "$repo/commits/refs/tags/$tag" --jq .sha)" = "$GITHUB_SHA"
+          if [[ "$published" == false || "$history" == identical ]]; then
+            test "$(gh release view --json tagName --jq .tagName)" = "$tag"
+          fi

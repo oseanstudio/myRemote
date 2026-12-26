@@ -1,5 +1,4 @@
 use std::io;
-use std::process::{Command, Stdio};
 
 use evdev::{uinput::VirtualDevice, AttributeSet, InputEvent, KeyCode, RelativeAxisCode};
 
@@ -112,15 +111,14 @@ impl Desktop {
         emit(&mut self.mouse, &events[..event_count]);
     }
 
-    pub fn volume(&self) -> Option<f64> {
-        let output = Command::new("wpctl")
-            .args(["get-volume", "@DEFAULT_AUDIO_SINK@"])
-            .output()
-            .ok()?;
-        if !output.status.success() {
-            return None;
-        }
-        let text = String::from_utf8(output.stdout).ok()?;
+    pub fn volume() -> Option<f64> {
+        let output = super::mixer_output(
+            "wpctl",
+            &["get-volume", "@DEFAULT_AUDIO_SINK@"],
+            super::mixer_deadline(),
+        )
+        .ok()?;
+        let text = String::from_utf8(output).ok()?;
         if text.contains("[MUTED]") {
             return Some(0.0);
         }
@@ -128,17 +126,18 @@ impl Desktop {
         Some(level.clamp(0.0, 1.0))
     }
 
-    pub fn set_volume(&self, volume: f64) {
+    pub fn set_volume(volume: f64) {
         let level = format!("{:.0}%", volume * 100.0);
-        let result = Command::new("wpctl")
-            .args(["set-volume", "@DEFAULT_AUDIO_SINK@", &level])
-            .stderr(Stdio::null())
-            .status();
-        if result.is_ok_and(|status| status.success()) && volume > 0.0 {
-            let _ = Command::new("wpctl")
-                .args(["set-mute", "@DEFAULT_AUDIO_SINK@", "0"])
-                .stderr(Stdio::null())
-                .status();
+        let until = super::mixer_deadline();
+        if super::mixer_output(
+            "wpctl",
+            &["set-volume", "@DEFAULT_AUDIO_SINK@", &level],
+            until,
+        )
+        .is_ok()
+            && volume > 0.0
+        {
+            let _ = super::mixer_output("wpctl", &["set-mute", "@DEFAULT_AUDIO_SINK@", "0"], until);
         }
     }
 }

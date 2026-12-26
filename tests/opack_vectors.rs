@@ -289,3 +289,87 @@ fn apple_scalar_reference_slots() {
         ])
     );
 }
+
+#[test]
+fn opack_reference_width_boundaries() {
+    // A nested array fills the shared table. Crossing 32 and 255 switches
+    // from inline references to one-byte and then two-byte indices.
+    let values: Vec<_> = (0..=256).map(|i| Value::Int(300 + i)).collect();
+    let repeated = [32, 33, 255, 256].map(|i| values[i].clone());
+    let message = arr(vec![arr(values), arr(repeated.into())]);
+    let bytes = pack(&message);
+    assert!(bytes.ends_with(&[0x03, 0xd4, 0xc0, 0xc1, 0x21, 0xc1, 0xff, 0xc2, 0x00, 0x01]));
+    let (decoded, rest) = unpack(&bytes).unwrap();
+    assert!(rest.is_empty());
+    assert_eq!(decoded, message);
+}
+
+#[test]
+fn opack_references_preserve_wire_bits() {
+    // The two encodings of 255 have different signs in Apple's decoder.
+    // Floating point +0 and -0 compare equal but occupy distinct slots.
+    let bytes = hex::decode("d830ff31ff00360000000000000000360000000000000080a0a1a2a3").unwrap();
+    let (message, rest) = unpack(&bytes).unwrap();
+    assert!(rest.is_empty());
+    assert_eq!(pack(&message), bytes);
+}
+
+#[test]
+fn opack_wide_string_and_data_lengths_have_different_markers() {
+    for (value, marker) in [
+        (Value::Str("x".repeat(65536)), 0x64),
+        (Value::Bytes(vec![0; 65536]), 0x93),
+    ] {
+        let bytes = pack(&value);
+        assert_eq!(&bytes[..5], &[marker, 0, 0, 1, 0]);
+        let (decoded, rest) = unpack(&bytes).unwrap();
+        assert!(rest.is_empty());
+        assert_eq!(decoded, value);
+    }
+}
+
+#[test]
+fn opack_aliases_share_slots_across_containers_and_preserve_the_tail() {
+    // Empty inline values and -1 occupy no slot. Explicit lengths do.
+    let bytes = hex::decode("d9407007610091004166a0a1a2ff").unwrap();
+    let (Value::Array(items), tail) = unpack(&bytes).unwrap() else {
+        panic!()
+    };
+    assert_eq!(tail, [0xff]);
+    assert_eq!(&items[6..], &[Value::str(""), b(""), Value::str("f")]);
+    for marker in 0xc1..=0xc4 {
+        let mut nested = vec![0xd2, 0x41, b'a'];
+        nested.extend([0xd1; 30]);
+        nested.push(marker);
+        for _ in 0..marker - 0xc0 {
+            assert!(unpack(&nested).is_err());
+            nested.push(0);
+        }
+        assert!(unpack(&nested).is_ok());
+        nested.insert(3, 0xd1);
+        assert!(unpack(&nested)
+            .unwrap_err()
+            .to_string()
+            .contains("nesting limit"));
+    }
+}
+
+#[test]
+fn opack_counts_every_expanded_alias_against_the_allocation_limit() {
+    // One array, four values, a reference slot and four expanded byte buffers.
+    let limit = (256 * 1024 - 6 * std::mem::size_of::<Value>()) / 4;
+    let repeated = |length: usize| {
+        let mut bytes = vec![0xd4, 0x92];
+        bytes.extend((length as u16).to_le_bytes());
+        bytes.resize(bytes.len() + length, 1);
+        bytes.extend([0xa0; 3]);
+        bytes
+    };
+    let bytes = repeated(limit);
+    assert!(unpack(&bytes).is_ok());
+    let bytes = repeated(limit + 1);
+    assert!(unpack(&bytes)
+        .unwrap_err()
+        .to_string()
+        .contains("allocation limit"));
+}

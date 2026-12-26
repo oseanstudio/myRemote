@@ -772,21 +772,13 @@ fn flag(element: &OwnedCf, name: &CStr) -> Option<bool> {
     }
 }
 
-fn find_element(root: OwnedCf, mut matches: impl FnMut(&OwnedCf) -> bool) -> Option<OwnedCf> {
+fn find_element(root: OwnedCf, matches: impl FnMut(&OwnedCf) -> bool) -> Option<OwnedCf> {
     let children = OwnedCf::string(c"AXChildren")?;
-    let mut pending = VecDeque::from([root]);
-    let deadline = Instant::now() + Duration::from_millis(200);
-    for _ in 0..200 {
-        if Instant::now() >= deadline {
-            break;
-        }
-        let element = pending.pop_front()?;
-        if matches(&element) {
-            return Some(element);
-        }
+    search_elements(root, matches, |element, limit, pending| {
         let mut result = null();
-        let status =
-            unsafe { AXUIElementCopyAttributeValues(element.0, children.0, 0, 64, &mut result) };
+        let status = unsafe {
+            AXUIElementCopyAttributeValues(element.0, children.0, 0, limit as isize, &mut result)
+        };
         if let Some(array) = OwnedCf::new(result).filter(|_| status == 0) {
             for index in 0..unsafe { CFArrayGetCount(array.0) } {
                 let child = unsafe { CFArrayGetValueAtIndex(array.0, index) };
@@ -794,6 +786,30 @@ fn find_element(root: OwnedCf, mut matches: impl FnMut(&OwnedCf) -> bool) -> Opt
                     pending.extend(OwnedCf::new(unsafe { CFRetain(child) }));
                 }
             }
+        }
+    })
+}
+
+fn search_elements<T>(
+    root: T,
+    mut matches: impl FnMut(&T) -> bool,
+    mut enqueue: impl FnMut(&T, usize, &mut VecDeque<T>),
+) -> Option<T> {
+    let mut pending = VecDeque::from([root]);
+    let deadline = Instant::now() + Duration::from_millis(200);
+    for remaining in (0_usize..200).rev() {
+        if Instant::now() >= deadline {
+            break;
+        }
+        let element = pending.pop_front()?;
+        if matches(&element) {
+            return Some(element);
+        }
+        // Queued nodes consume the next visits in breadth-first order.
+        // Avoid AX calls and retains for children beyond that budget.
+        let limit = remaining.saturating_sub(pending.len()).min(64);
+        if limit > 0 {
+            enqueue(&element, limit, &mut pending);
         }
     }
     None
@@ -805,6 +821,34 @@ mod tests {
         clock_seconds, handle, library_url, subtitle_choice, video_source, PlaybackAction, Player,
         VideoSource,
     };
+
+    #[test]
+    fn player_search_only_requests_children_it_can_visit_in_breadth_first_order() {
+        for (width, target, expected_calls) in
+            [(64, None, 4), (2, Some(199), 100), (1, Some(199), 199)]
+        {
+            let mut visited = Vec::new();
+            let mut calls = 0;
+            let mut retained = 0;
+            let found = super::search_elements(
+                0_usize,
+                |&node| {
+                    visited.push(node);
+                    Some(node) == target
+                },
+                |&node, limit, pending| {
+                    assert!((1..=64).contains(&limit));
+                    let n = limit.min(width);
+                    pending.extend((1..=n).map(|child| node * width + child));
+                    calls += 1;
+                    retained += n;
+                },
+            );
+            assert_eq!(found, target);
+            assert!(visited.into_iter().eq(0..200));
+            assert_eq!((calls, retained), (expected_calls, 199));
+        }
+    }
 
     #[test]
     fn library_keeps_the_active_origin_and_discards_player_parameters() {

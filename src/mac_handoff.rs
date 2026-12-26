@@ -83,6 +83,9 @@ impl Handoff {
             mac,
             password: password.clone(),
         };
+        // AppKit calls this on the main thread, outside Tokio. Attaching the
+        // helper's async pipes needs the receiver's I/O driver during spawn.
+        let _entered = runtime.enter();
         let mut child = Command::new(std::env::current_exe()?)
             .arg(HELPER)
             .stdin(Stdio::piped())
@@ -325,6 +328,24 @@ fn clean(value: Option<String>) -> Option<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn handoff_can_start_from_an_appkit_callback_outside_tokio() {
+        // In a unit test current_exe is the test harness. It rejects the
+        // helper flag, so this exercises only spawning and reaping the child.
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        assert!(Handle::try_current().is_err());
+        let mut helper = Handoff::start(runtime.handle(), "test").unwrap();
+        runtime.block_on(async {
+            tokio::time::timeout(Duration::from_secs(3), &mut helper.task)
+                .await
+                .expect("test child did not exit")
+                .unwrap();
+        });
+    }
 
     #[test]
     fn handoff_requires_fresh_progress_after_a_song_change_or_seek() {

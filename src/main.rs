@@ -85,6 +85,7 @@ impl Options {
                     || !arg.to_str().is_some_and(|arg| arg.starts_with("-psn_"))
             })
             .peekable();
+        let mut supplied_name = None;
         let mut options = Self {
             menu: args.peek().is_none()
                 && (cfg!(windows)
@@ -95,7 +96,7 @@ impl Options {
                                 .and_then(|dir| dir.extension())
                                 .is_some_and(|extension| extension == "app")
                         })),
-            name: default_name(),
+            name: String::new(),
             ip: None,
             tailnet_host: None,
             tailnet_bridge: None,
@@ -121,7 +122,7 @@ impl Options {
             };
             match arg {
                 "--menu" => options.menu = true,
-                "--name" => options.name = text()?,
+                "--name" => supplied_name = Some(text()?),
                 "--tailscale-host" | "--tailscale-bridge" => {
                     let ip: Ipv4Addr = text()?
                         .parse()
@@ -194,7 +195,8 @@ impl Options {
             }
             return Ok(Some(options));
         }
-        let name = options.name.trim();
+        let name = supplied_name.unwrap_or_else(default_name);
+        let name = name.trim();
         if name.is_empty() || name.len() > 63 || name.chars().any(char::is_control) {
             return Err(
                 "--name must have 1 to 63 UTF-8 bytes and contain no control characters".into(),
@@ -234,15 +236,32 @@ impl Options {
     }
 }
 
+#[cfg(target_os = "macos")]
+fn host_name() -> Option<String> {
+    let mut bytes = [0u8; 256];
+    // gethostname writes at most the supplied capacity. Reject truncated names.
+    if unsafe { libc::gethostname(bytes.as_mut_ptr().cast(), bytes.len()) } != 0 {
+        return None;
+    }
+    let name = std::ffi::CStr::from_bytes_until_nul(&bytes)
+        .ok()?
+        .to_str()
+        .ok()?;
+    Some(name.trim().trim_end_matches(".local").to_owned())
+}
+
+#[cfg(not(target_os = "macos"))]
+fn host_name() -> Option<String> {
+    let output = std::process::Command::new("hostname").output().ok()?;
+    if !output.status.success() {
+        return None;
+    }
+    let host = String::from_utf8(output.stdout).ok()?;
+    Some(host.trim().trim_end_matches(".local").to_owned())
+}
+
 fn default_name() -> String {
-    let host = env::var("COMPUTERNAME").ok().or_else(|| {
-        let output = std::process::Command::new("hostname").output().ok()?;
-        if !output.status.success() {
-            return None;
-        }
-        let host = String::from_utf8(output.stdout).ok()?;
-        Some(host.trim().trim_end_matches(".local").to_owned())
-    });
+    let host = env::var("COMPUTERNAME").ok().or_else(host_name);
     let mut name = "myRemote".to_string();
     if let Some(host) =
         host.filter(|host| !host.trim().is_empty() && !host.chars().any(char::is_control))

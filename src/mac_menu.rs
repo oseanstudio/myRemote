@@ -643,7 +643,7 @@ impl MenuController {
             let Some(approval) = approval.as_mut() else {
                 return;
             };
-            (approval.granted(), approval.permission())
+            (approval.granted(Instant::now()), approval.permission())
         };
         let Some(grant) = grant else {
             if permission == Permission::Accessibility {

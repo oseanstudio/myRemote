@@ -30,7 +30,15 @@ impl Host {
             loop {
                 tokio::select! {
                     Some(_) = clients.join_next(), if !clients.is_empty() => {}
-                    Ok((mut stream, peer)) = listener.accept(), if clients.len() < 16 => {
+                    incoming = listener.accept(), if clients.len() < 16 => {
+                        let (mut stream, peer) = match incoming {
+                            Ok(client) => client,
+                            Err(error) => {
+                                tracing::debug!("Tailscale discovery accept failed: {error}");
+                                tokio::time::sleep(Duration::from_millis(100)).await;
+                                continue;
+                            }
+                        };
                         if !matches!(peer.ip(), std::net::IpAddr::V4(ip) if is_tailnet(ip)) {
                             continue;
                         }

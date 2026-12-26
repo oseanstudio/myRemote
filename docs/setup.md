@@ -110,7 +110,18 @@ The receiver uses Bonjour for discovery. On macOS, it advertises through the sys
 
 On macOS, **Beta → Nearby iPhone** in the menu enables experimental peer-to-peer Wi‑Fi alongside normal discovery. Keep Wi‑Fi and Bluetooth turned on on both devices. To test without a shared network, disconnect both devices from their Wi‑Fi networks while leaving the radios on, unplug Ethernet if connected, and open Apple TV Remote on the nearby iPhone. Choose the same **myRemote** name on Wi‑Fi and Nearby. Both routes share the same pairing. Wi‑Fi and Ethernet always advertise the direct LAN listener, even while Nearby starts or reconnects. Only the peer-to-peer interface advertises the Nearby control port. Previously cached Nearby addresses still work while Nearby is enabled. If prompted, use **Pair iPhone…** on the Mac. Apple TV Remote discovery and reconnection over this link need testing on an iPhone.
 
-If Remote is slow to reopen, choose **Beta → Connection Report…** on the Mac immediately after the delay. The report shows separate Bonjour and Nearby status and the last 12 connection steps with their ages. Each socket opening identifies the direct or Nearby listener that accepted it. They stay in memory and contain no network addresses, device names, or input contents. **Copy Summary** copies the report only when you choose it.
+### Connection reports
+
+If Remote is slow to reopen, choose **Beta → Connection Report…** on the Mac immediately after the delay. The report keeps the last 12 steps in memory with their ages, a temporary socket number and the listener that accepted each connection. **Copy Summary** copies it only when you choose it. The summary excludes network addresses, device names, pairing codes and input contents.
+
+| Last step | What to check |
+| --- | --- |
+| No new socket opened | Check the network and Bonjour. A ready Nearby registration can coexist with an inactive Apple peer interface (AWDL). An active interface alone cannot confirm the phone reached the Mac. |
+| Socket opened, no verification | Check the verification rejects and timeout counts. Media and AirPlay discovery probes are counted separately. |
+| Verified, no Remote start | The phone can keep a verified connection ready in the background. A parked connection can reopen after another takes over. Compare the recent steps with when you opened Remote. |
+| Remote started, no input | Try Back. If input arrives but the pointer stays still, check the mouse permission line. |
+
+The two timing fields show the latest completed socket-to-verification and verification-to-Remote intervals. They can come from different connections. The second may include time the phone deliberately spent in the background. Neither measures time spent in the iPhone picker.
 
 To read the same report from Terminal or an existing SSH session as the Mac user running myRemote, run `/Applications/myRemote.app/Contents/MacOS/myremote --connection-report`. For a custom pairing directory, include the same `--state-dir PATH`. The command requests one live snapshot through a local, owner-only socket. It does not start a second receiver, open a network port or save the report. If the receiver has quit, no report is available.
 
@@ -145,6 +156,21 @@ An optional interoperability test runs against independent Companion clients and
 python -m pip install pyatv==0.18.0 srptools==1.0.1
 python tests/companion_smoke.py target/release/myremote
 ```
+
+The reconnect test includes pairing verification on a fresh TCP connection and a warm reopen on the same encrypted connection. Both run through the first dry-run pointer movement. Initial pairing and phone discovery are outside the timing window.
+
+```sh
+python tests/reconnect.py target/release/myremote --cycles 1000
+# Additional macOS checks
+python tests/bonjour_smoke.py target/release/myremote
+python tests/reconnect.py target/release/myremote --ipv6
+python tests/reconnect.py target/release/myremote --nearby
+python tests/reconnect.py target/release/myremote --sample 60 --cycles 6000
+```
+
+Nearby uses real Network.framework listeners over loopback. It also switches paths and interrupts a live connection every 25 turns. `--sample` compiles a small Swift helper, measures the indicated seconds per idle state, then reports the reconnect workload and a 15-second settling interval. `--soak` adds a real hour to check warm reuse and inactive socket expiry. These tests do not measure iPhone or radio latency.
+
+After a stable release, run `python tests/macos_update.py /Applications/myRemote.app VERSION --rollback` with the **previous** version still installed, its trusted Git tag present, and Python 3.12 in the test environment. Replace `VERSION` with the numeric latest version. The test builds the previous updater with a temporary destination and a headless version probe in place of launching the menu. It downloads the public package, tests an update and a simulated relaunch failure, then reconnects with temporary pairing data. It leaves the installed app alone.
 
 ## Credits
 

@@ -4,8 +4,8 @@ pub mod diagnostics;
 use std::ffi::{c_char, c_void, CString};
 use std::io;
 use std::ptr::{null, NonNull};
-use std::sync::atomic::{AtomicU16, AtomicU32, Ordering};
-use std::sync::Arc;
+use std::sync::atomic::{AtomicU32, Ordering};
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use block2::{Block, RcBlock};
@@ -15,8 +15,10 @@ use myremote::{
 };
 use tokio::io::{AsyncReadExt, AsyncWriteExt, DuplexStream};
 use tokio::runtime::Handle;
-use tokio::sync::mpsc;
+use tokio::sync::{mpsc, oneshot};
 use tokio::task::{JoinHandle, JoinSet};
+
+use crate::mac_bonjour::PeerPort;
 
 type Raw = *mut c_void;
 type Configure = Block<dyn Fn(Raw)>;
@@ -39,10 +41,7 @@ fn nearby_instance(prefix: &str, name: &str) -> String {
     format!("{prefix}{}{NEARBY_SUFFIX}", &name[..end])
 }
 
-fn record_instance(name: &str, record: &DiscoveryRecord) -> io::Result<CString> {
-    if record.service_type != PEER_AIRPLAY_SERVICE {
-        return Ok(CString::new(name)?);
-    }
+fn peer_airplay_instance(name: &str, record: &DiscoveryRecord) -> io::Result<CString> {
     // Match the device-ID-prefixed service instance used for peer AirPlay discovery.
     let id = record
         .txt
@@ -159,7 +158,7 @@ impl Nearby {
             .iter()
             .map(|listener| {
                 (listener.state.load(Ordering::Acquire) == LISTENER_READY)
-                    .then(|| listener.port.load(Ordering::Relaxed))
+                    .then(|| listener.port.get())
                     .filter(|port| *port != 0)
             })
             .collect()
@@ -202,7 +201,7 @@ impl Nearby {
 struct Listener {
     native: Arc<NetworkObject>,
     state: Arc<AtomicU32>,
-    port: Arc<AtomicU16>,
+    port: Arc<PeerPort>,
     task: JoinHandle<()>,
 }
 
@@ -258,23 +257,20 @@ impl Listener {
         })?);
         let (incoming, accepted) = mpsc::channel(MAX_CONNECTIONS);
         let state = Arc::new(AtomicU32::new(0));
-        let port = Arc::new(AtomicU16::new(0));
+        let port = Arc::new(PeerPort::default());
         let state_notice = {
             let state = state.clone();
             let port = port.clone();
             let native = Arc::downgrade(&native);
             let service = record.service_type.clone();
             RcBlock::new(move |next: u32, error: Raw| {
-                if next == LISTENER_READY {
-                    if let Some(listener) = native.upgrade() {
-                        port.store(
-                            unsafe { nw_listener_get_port(listener.raw()) },
-                            Ordering::Release,
-                        );
-                    }
+                port.set(if next == LISTENER_READY {
+                    native.upgrade().map_or(0, |listener| unsafe {
+                        nw_listener_get_port(listener.raw())
+                    })
                 } else {
-                    port.store(0, Ordering::Release);
-                }
+                    0
+                });
                 if !error.is_null() {
                     tracing::debug!(
                         "Nearby {service} listener state {next}: macOS error {}",
@@ -297,7 +293,7 @@ impl Listener {
             // Only the peer-specific service needs its own descriptor. Shared
             // services are registered once by the native Bonjour worker.
             if record.service_type == PEER_AIRPLAY_SERVICE {
-                let name = record_instance(target.name(), &record)?;
+                let name = peer_airplay_instance(target.name(), &record)?;
                 let service = CString::new(record.service_type.as_str())?;
                 let txt = crate::mac_bonjour::txt_record(&record.txt)?;
                 let descriptor =
@@ -345,7 +341,7 @@ async fn serve(
     queue: DispatchRetained<DispatchQueue>,
     target: Arc<PeerTarget>,
     service: String,
-    port: Arc<AtomicU16>,
+    port: Arc<PeerPort>,
 ) {
     let mut clients = JoinSet::new();
     let mut pending = PendingConnections::default();
@@ -358,7 +354,7 @@ async fn serve(
                 let Some(displaced) = pending.admit(clients.len()) else { continue };
                 let service = service.clone();
                 let target = target.clone();
-                let port = port.load(Ordering::Relaxed);
+                let port = port.get();
                 unsafe {
                     nw_connection_set_queue(connection.0.raw(), &queue);
                     nw_connection_start(connection.0.raw());
@@ -373,6 +369,20 @@ async fn serve(
 }
 
 struct Connection(NetworkObject);
+
+// Each Network.framework send or receive completes once. RcBlock requires
+// an Fn, and cancellation may deliver that completion after the await ends.
+fn completion<T: Send>() -> (impl Fn(T) + Send + Sync, oneshot::Receiver<T>) {
+    let (sender, response) = oneshot::channel();
+    let slot = Mutex::new(Some(sender));
+    let deliver = move |result| {
+        let sender = slot.lock().ok().and_then(|mut pending| pending.take());
+        if let Some(sender) = sender {
+            let _ = sender.send(result);
+        }
+    };
+    (deliver, response)
+}
 
 impl Connection {
     async fn transfer(self, stream: DuplexStream) {
@@ -410,7 +420,7 @@ impl Connection {
     }
 
     async fn receive(&self) -> io::Result<(Vec<u8>, bool)> {
-        let (complete, mut response) = mpsc::channel(1);
+        let (complete, response) = completion();
         {
             let handler = RcBlock::new(
                 move |data: Raw, _context: Raw, final_chunk: u8, error: Raw| {
@@ -420,22 +430,22 @@ impl Connection {
                             .map_or_else(Vec::new, DispatchData::to_vec);
                         (bytes, final_chunk != 0)
                     });
-                    let _ = complete.try_send(result);
+                    complete(result);
                 },
             );
             unsafe {
                 nw_connection_receive(self.0.raw(), 1, BUFFER as u32, RcBlock::as_ptr(&handler));
             }
         }
-        response.recv().await.ok_or_else(closed)?
+        response.await.map_err(|_| closed())?
     }
 
     async fn send(&self, bytes: Option<&[u8]>) -> io::Result<()> {
-        let (complete, mut response) = mpsc::channel(1);
+        let (complete, response) = completion();
         {
             let data = bytes.map(DispatchData::from_bytes);
             let handler = RcBlock::new(move |error: Raw| {
-                let _ = complete.try_send(network_result(error));
+                complete(network_result(error));
             });
             unsafe {
                 nw_connection_send(
@@ -448,10 +458,10 @@ impl Connection {
                 );
             }
         }
-        tokio::time::timeout(Duration::from_secs(5), response.recv())
+        tokio::time::timeout(Duration::from_secs(5), response)
             .await
             .map_err(|_| io::Error::new(io::ErrorKind::TimedOut, "Nearby send stalled"))?
-            .ok_or_else(closed)?
+            .map_err(|_| closed())?
     }
 }
 
@@ -472,4 +482,22 @@ fn network_result(error: Raw) -> io::Result<()> {
 
 fn closed() -> io::Error {
     io::Error::new(io::ErrorKind::ConnectionAborted, "nearby connection closed")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::completion;
+    #[tokio::test]
+    async fn one_completion_per_network_operation_even_after_cancel() {
+        let (deliver, result) = completion();
+        deliver(1);
+        deliver(2);
+        assert_eq!(result.await.unwrap(), 1);
+        let (deliver, result) = completion();
+        drop(result);
+        deliver(3);
+        let (deliver, result) = completion::<()>();
+        drop(deliver);
+        assert!(result.await.is_err());
+    }
 }

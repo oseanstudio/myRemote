@@ -18,7 +18,7 @@ use tracing::{debug, warn};
 
 use crate::pairing::{Role, PAIRING_WINDOW};
 use crate::session::{CompanionSession, Endpoint, DEVICE_MODEL, SOURCE_VERSION};
-use crate::{Error, PairingState, RemoteInput, Result, TrackpadMode};
+use crate::{Error, FrameType, PairingState, RemoteInput, Result, TrackpadMode};
 
 const MAX_FRAME_SIZE: usize = 64 * 1024;
 pub const MAX_CONNECTIONS: usize = 32;
@@ -569,7 +569,7 @@ async fn companion_endpoint(
 }
 
 /// Bound speculative opens on both TCP transports. Under pressure the oldest
-/// socket still waiting for its first header yields to a new connection.
+/// socket that hasn't started pairing or verification yields to a new connection.
 #[derive(Default)]
 pub struct PendingConnections(VecDeque<oneshot::Sender<()>>);
 
@@ -643,6 +643,39 @@ async fn run_session(
     result
 }
 
+// Waiting for the first byte is idle time. The frame budget starts there,
+// even if TCP delivers the other three header bytes in a later segment.
+async fn read_frame(
+    reader: &mut (impl AsyncRead + Unpin),
+    data: &mut Vec<u8>,
+    idle_deadline: Instant,
+    auth_deadline: Option<Instant>,
+) -> Result<([u8; 4], Instant)> {
+    let cap = |limit: Instant| auth_deadline.map_or(limit, |end| end.min(limit));
+    let mut header = [0; 4];
+    header[0] = timeout_at(cap(idle_deadline), reader.read_u8())
+        .await
+        .map_err(io::Error::from)??;
+    let deadline = cap(Instant::now() + Duration::from_secs(5));
+    timeout_at(deadline, async {
+        reader.read_exact(&mut header[1..]).await?;
+        let size = u32::from_be_bytes([0, header[1], header[2], header[3]]) as usize;
+        if size > MAX_FRAME_SIZE {
+            return Err(Error::Protocol("Companion frame too large".into()));
+        }
+        data.resize(size, 0);
+        reader.read_exact(data).await?;
+        // Tokio polls a ready read first, even after a timeout. Check the
+        // completed frame before dispatch if the task was busy elsewhere.
+        if Instant::now() >= deadline {
+            return Err(io::Error::from(io::ErrorKind::TimedOut).into());
+        }
+        Ok((header, deadline))
+    })
+    .await
+    .map_err(io::Error::from)?
+}
+
 async fn read_session(
     reader: &mut BufReader<impl AsyncRead + Unpin>,
     session: &mut CompanionSession,
@@ -650,8 +683,6 @@ async fn read_session(
     mut changes: tokio::sync::watch::Receiver<Role>,
 ) -> Result<()> {
     let auth_deadline = Instant::now() + PAIRING_WINDOW + Duration::from_secs(15);
-    let mut focus_poll = tokio::time::interval(Duration::from_millis(250));
-    focus_poll.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
     let mut media_poll = tokio::time::interval(Duration::from_secs(1));
     media_poll.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
     let mut media_probes = JoinSet::new();
@@ -660,42 +691,42 @@ async fn read_session(
         let header_deadline = session
             .idle_limit()
             .map_or(auth_deadline, |limit| Instant::now() + limit);
-        let mut header = [0; 4];
-        {
-            // Keep the same read alive across focus notifications, including
-            // when only part of the header has arrived.
-            let read = timeout_at(header_deadline, reader.read_exact(&mut header));
+        let auth_limit = (!session.is_verified()).then_some(auth_deadline);
+        let (header, frame_deadline) = {
+            // Keep handovers responsive during both header and body reads.
+            let read = read_frame(reader, &mut data, header_deadline, auth_limit);
             tokio::pin!(read);
             loop {
                 let touch_deadline = session.touch_deadline();
                 let seek_deadline = session.seek_deadline();
+                let focus_deadline = session.keyboard_deadline();
                 tokio::select! {
                     biased;
                     _ = async { displaced.as_mut().unwrap().await }, if displaced.is_some() => {
                         return Ok(());
                     }
-                    // Preserve a partial header and the independent encryption
+                    // Preserve a partial frame and the independent encryption
                     // counters when Remote moves to another verified socket.
-                    _ = changes.changed() => match *changes.borrow_and_update() {
-                        Role::Parked => {
-                            session.park();
-                            media_probes = JoinSet::new();
+                    _ = changes.changed() => {
+                        let role = *changes.borrow_and_update();
+                        match role {
+                            Role::Parked => {
+                                session.park();
+                                media_probes = JoinSet::new();
+                            }
+                            Role::Retired => return Ok(()),
+                            _ => {}
                         }
-                        Role::Retired => return Ok(()),
-                        _ => {}
                     },
                     // A buffered move or lift takes precedence over a local hold timer.
-                    result = &mut read => {
-                        result.map_err(|error| io::Error::new(io::ErrorKind::TimedOut, error))??;
-                        break;
-                    }
+                    result = &mut read => break result?,
                     _ = tokio::time::sleep_until(touch_deadline.unwrap_or(header_deadline)), if touch_deadline.is_some() => {
                         session.touch_timer();
                     }
                     _ = tokio::time::sleep_until(seek_deadline.unwrap_or(header_deadline)), if seek_deadline.is_some() => {
                         session.repeat_seek();
                     }
-                    _ = focus_poll.tick(), if session.watches_keyboard_focus() && !session.has_keyboard_probe() => {
+                    _ = tokio::time::sleep_until(focus_deadline.unwrap_or(header_deadline)), if focus_deadline.is_some() => {
                         session.queue_keyboard_probe();
                     }
                     focus = session.keyboard_probe_result(), if session.has_keyboard_probe() => {
@@ -714,26 +745,26 @@ async fn read_session(
                     }
                 }
             }
-        }
-        if let Some(mut cancel) = displaced.take() {
-            // Resolve a race between the first header and a new accept.
+        };
+        if let Some(mut cancel) = displaced.take_if(|_| {
+            matches!(
+                FrameType::from_u8(header[0]),
+                Some(FrameType::PsStart | FrameType::PvStart)
+            )
+        }) {
+            // Keepalives are still speculative. Resolve a race between
+            // starting authentication and admitting a new connection.
             cancel.close();
             if cancel.try_recv().is_ok() {
                 return Ok(());
             }
         }
-        let size = u32::from_be_bytes([0, header[1], header[2], header[3]]) as usize;
-        if size > MAX_FRAME_SIZE {
-            return Err(Error::Protocol("Companion frame too large".into()));
-        }
-        data.resize(size, 0);
-        let frame_deadline = header_deadline.min(Instant::now() + Duration::from_secs(5));
-        timeout_at(frame_deadline, async {
-            reader.read_exact(&mut data).await?;
-            session.handle_frame(header[0], &data, &header).await
-        })
+        timeout_at(
+            frame_deadline,
+            session.handle_frame(header[0], &data, &header),
+        )
         .await
-        .map_err(|error| io::Error::new(io::ErrorKind::TimedOut, error))??;
+        .map_err(io::Error::from)??;
     }
 }
 
@@ -742,7 +773,6 @@ mod tests {
     use super::*;
     use crate::opack::{self, Value};
     use crate::tlv::{self, tags};
-    use crate::FrameType;
     use std::collections::BTreeMap;
     use tokio::io::AsyncWriteExt;
 
@@ -786,6 +816,86 @@ mod tests {
         })
         .await
         .unwrap()
+    }
+
+    #[tokio::test]
+    async fn a_frame_arriving_just_before_idle_expiry_has_time_to_finish() {
+        let start = Instant::now();
+        let idle = start + Duration::from_millis(2);
+        let frame = |auth| async move {
+            let mut bytes = &[1, 0, 0, 0][..];
+            read_frame(&mut bytes, &mut Vec::new(), idle, auth).await
+        };
+        let (_, deadline) = frame(None).await.unwrap();
+        assert!(deadline >= start + Duration::from_secs(5));
+        let cap = start + Duration::from_secs(1);
+        assert_eq!(frame(Some(cap)).await.unwrap().1, cap);
+        assert!(
+            matches!(frame(Some(start)).await, Err(Error::Io(e)) if e.kind() == io::ErrorKind::TimedOut)
+        );
+    }
+
+    #[tokio::test]
+    async fn a_late_buffered_body_cannot_bypass_the_authentication_limit() {
+        let (mut phone, mut reader) = tokio::io::duplex(8);
+        phone.write_all(&[1, 0, 0, 1]).await.unwrap();
+        let mut data = Vec::new();
+        let limit = Instant::now() + Duration::from_millis(25);
+        let frame = read_frame(&mut reader, &mut data, limit, Some(limit));
+        tokio::pin!(frame);
+        tokio::select! {
+            biased;
+            _ = &mut frame => panic!("frame should still need one byte"),
+            _ = std::future::ready(()) => {}
+        }
+        // Another branch kept the connection busy until the body was late.
+        tokio::time::sleep_until(limit).await;
+        phone.write_u8(0).await.unwrap();
+        assert!(matches!(frame.await, Err(Error::Io(e)) if e.kind() == io::ErrorKind::TimedOut));
+    }
+
+    #[tokio::test]
+    async fn speculative_keepalives_yield_to_a_new_connection_but_pairing_does_not() {
+        let directory = tempfile::tempdir().unwrap();
+        let state = Arc::new(PairingState::open(directory.path()).unwrap());
+        state.enable_pairing();
+        let mut pending = PendingConnections::default();
+        // A one-frame pipe proves a full NoOp was consumed before admission.
+        let (mut client, stream) = tokio::io::duplex(4);
+        let task = tokio::spawn(run_session(
+            tokio::io::split(stream),
+            pending.admit(0),
+            Arc::new(NoInput),
+            state.clone(),
+            "test".into(),
+            TrackpadMode::Mouse,
+            Endpoint::Direct(None),
+        ));
+        timeout(Duration::from_secs(3), async {
+            client.write_all(&[1, 0, 0, 0, 1, 0, 0, 0]).await.unwrap();
+            let ticket = pending
+                .admit(MAX_CONNECTIONS)
+                .expect("NoOp reserved a slot");
+            task.await.unwrap().unwrap();
+
+            let (mut client, stream) = tokio::io::duplex(4096);
+            let task = tokio::spawn(run_session(
+                tokio::io::split(stream),
+                Some(ticket),
+                Arc::new(NoInput),
+                state,
+                "test".into(),
+                TrackpadMode::Mouse,
+                Endpoint::Direct(None),
+            ));
+            client.write_all(&pairing_request()).await.unwrap();
+            assert_eq!(client.read_u8().await.unwrap(), FrameType::PsNext as u8);
+            assert!(pending.admit(MAX_CONNECTIONS).is_none());
+            drop(client);
+            let _ = task.await.unwrap();
+        })
+        .await
+        .unwrap();
     }
 
     #[tokio::test]

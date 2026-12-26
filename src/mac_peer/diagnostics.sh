@@ -26,8 +26,10 @@ summarize() {
                 if (source in local) mac_queries++
                 else peer_queries++
             }
-            if (source in local && message ~ /[0-9]+\/[0-9]+\/[0-9]+[[:space:]]/ &&
-                message ~ /nearby\._companion-link\._tcp\.local([.[:space:]]|$)/) nearby_answers++
+            # AWDL and LAN use the same instance name. Count local Companion
+            # replies on this interface, including PTR, SRV and TXT answers.
+            if (source in local && message ~ /[1-9][0-9]*\/[0-9]+\/[0-9]+[[:space:]]/ &&
+                message ~ /[.[:space:]]_companion-link\._tcp\.local([.[:space:]]|$)/) nearby_answers++
         }
         END {
             printf "%d %d %d %d\n", packets, peer_queries, mac_queries, nearby_answers

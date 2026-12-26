@@ -1,7 +1,6 @@
 use std::ffi::{c_char, c_void};
 use std::hash::{DefaultHasher, Hash, Hasher};
 use std::io;
-use std::process::Command;
 use std::ptr::{null, null_mut};
 use std::time::{Duration, Instant};
 
@@ -145,6 +144,7 @@ unsafe extern "C" {
         wheel2: i32,
         wheel3: i32,
     ) -> Event;
+    #[cfg(not(test))]
     fn CGEventPost(tap: u32, event: Event);
     fn CGEventSetFlags(event: Event, flags: u64);
     fn CGEventSetIntegerValueField(event: Event, field: u32, value: i64);
@@ -633,13 +633,14 @@ impl Desktop {
         if !can_post_input() {
             return None;
         }
-        let output = Command::new("/usr/bin/osascript").args([
-            "-e", "get {output volume of (get volume settings), output muted of (get volume settings)}",
-        ]).output().ok()?;
-        if !output.status.success() {
-            return None;
+        if let Some(level) = output_volume(audio_property) {
+            return Some(level);
         }
-        let line = String::from_utf8(output.stdout).ok()?;
+        // Some external outputs lack a main scalar or a mute property.
+        let output = super::mixer_output("/usr/bin/osascript", &[
+            "-e", "get {output volume of (get volume settings), output muted of (get volume settings)}",
+        ], super::mixer_deadline()).ok()?;
+        let line = String::from_utf8(output).ok()?;
         let (level, muted) = line.trim().split_once(',')?;
         match muted.trim() {
             "true" => Some(0.0),
@@ -653,14 +654,57 @@ impl Desktop {
             return;
         }
         let script = format!("set volume output volume {:.0}", volume * 100.0);
-        let mut command = Command::new("/usr/bin/osascript");
-        command.args(["-e", &script]);
+        let mut args = vec!["-e", script.as_str()];
         if volume > 0.0 {
-            command.args(["-e", "set volume without output muted"]);
+            args.extend(["-e", "set volume without output muted"]);
         }
-        if !command.status().is_ok_and(|status| status.success()) {
+        if super::mixer_output("/usr/bin/osascript", &args, super::mixer_deadline()).is_err() {
             tracing::warn!("cannot set macOS output volume");
         }
+    }
+}
+
+#[link(name = "CoreAudio", kind = "framework")]
+unsafe extern "C" {
+    fn AudioObjectGetPropertyData(
+        object: u32,
+        address: *const [u32; 3],
+        qualifier_size: u32,
+        qualifier: *const c_void,
+        size: *mut u32,
+        data: *mut c_void,
+    ) -> i32;
+}
+
+// AudioObjectPropertyAddress is selector, scope, element. These properties
+// all return exactly four bytes (AudioDeviceID, UInt32 or Float32).
+fn audio_property(object: u32, selector: &[u8; 4], scope: &[u8; 4]) -> Option<u32> {
+    let address = [u32::from_be_bytes(*selector), u32::from_be_bytes(*scope), 0];
+    let mut size = 4u32;
+    let mut bits = 0u32;
+    let status = unsafe {
+        AudioObjectGetPropertyData(
+            object,
+            &address,
+            0,
+            null(),
+            &mut size,
+            (&raw mut bits).cast(),
+        )
+    };
+    (status == 0 && size == 4).then_some(bits)
+}
+
+fn output_volume(read: impl Fn(u32, &[u8; 4], &[u8; 4]) -> Option<u32>) -> Option<f64> {
+    // Resolve the default output each time, including after a Bluetooth handoff.
+    let device = read(1, b"dOut", b"glob").filter(|id| *id != 0)?;
+    match read(device, b"mute", b"outp")? {
+        1 => Some(0.0),
+        0 => {
+            let level = f32::from_bits(read(device, b"vmvc", b"outp")?);
+            (0.0..=1.0).contains(&level).then_some(f64::from(level))
+        }
+        _ => None,
     }
 }
 
@@ -813,9 +857,118 @@ fn media_key(key: isize) {
     }
 }
 
+// Unit tests construct real Quartz events but never link the posting function.
+#[cfg(test)]
+use tests::capture as CGEventPost;
+
 #[cfg(test)]
 mod tests {
     use super::{desktop_destination, post_text_graphemes, suggestion_keys, DisplayBounds, Point};
+
+    use std::cell::RefCell;
+
+    #[derive(Debug, PartialEq)]
+    enum Captured {
+        Mouse(u32, u32, Point, i64, i64, i64),
+        Key(u32, u32, i64, String),
+    }
+
+    thread_local! {
+        static EVENTS: RefCell<Vec<Captured>> = const { RefCell::new(Vec::new()) };
+    }
+
+    pub(super) unsafe fn capture(tap: u32, event: super::Event) {
+        unsafe extern "C" {
+            fn CGEventGetType(event: super::Event) -> u32;
+            fn CGEventGetIntegerValueField(event: super::Event, field: u32) -> i64;
+            fn CGEventKeyboardGetUnicodeString(
+                event: super::Event,
+                max: usize,
+                len: *mut usize,
+                text: *mut u16,
+            );
+        }
+        let kind = CGEventGetType(event);
+        let field = |key| CGEventGetIntegerValueField(event, key);
+        let sample = if matches!(kind, 10 | 11) {
+            let mut text = [0; 20];
+            let mut len = 0;
+            CGEventKeyboardGetUnicodeString(event, text.len(), &mut len, text.as_mut_ptr());
+            Captured::Key(
+                tap,
+                kind,
+                field(9),
+                String::from_utf16(&text[..len]).unwrap(),
+            )
+        } else {
+            Captured::Mouse(
+                tap,
+                kind,
+                super::CGEventGetLocation(event),
+                field(3),
+                field(0),
+                field(1),
+            )
+        };
+        EVENTS.with(|events| events.borrow_mut().push(sample));
+    }
+
+    #[test]
+    fn quartz_preserves_click_counts_drag_numbers_and_unicode_key_pairs() {
+        use Captured::*;
+        let p = Point {
+            x: -200.5,
+            y: 301.25,
+        };
+        let q = Point {
+            x: 190.5,
+            y: 330.75,
+        };
+        let mut expected = Vec::new();
+        for (kind, at, button, number, count) in [
+            (1, p, 0, 17, 2),
+            (2, p, 0, 17, 2),
+            (3, p, 1, 18, 1),
+            (4, p, 1, 18, 1),
+            (1, p, 0, 19, 1),
+            (6, q, 0, 19, 1),
+            (2, q, 0, 19, 1),
+        ] {
+            assert!(super::post_mouse(
+                kind,
+                at,
+                button,
+                Some(number),
+                Some(count)
+            ));
+            expected.push(Mouse(0, kind, at, i64::from(button), number, count));
+        }
+        assert!(super::Desktop::post_text(0, 0, "a\u{301}🦉"));
+        for text in ["a\u{301}", "🦉"] {
+            expected.push(Key(1, 10, 49, text.into()));
+            expected.push(Key(1, 11, 49, text.into()));
+        }
+        assert_eq!(EVENTS.with(RefCell::take), expected);
+    }
+
+    #[test]
+    fn audio_reads_follow_the_default_output_and_fall_back_for_missing_properties() {
+        let read = |id, mute, level: Option<f32>| {
+            super::output_volume(|object, selector, scope| match (object, selector, scope) {
+                (1, b"dOut", b"glob") => Some(id),
+                (_, b"mute", b"outp") if object == id => mute,
+                (_, b"vmvc", b"outp") if object == id => level.map(f32::to_bits),
+                _ => panic!("unexpected Core Audio property"),
+            })
+        };
+        assert_eq!(read(42, Some(0), Some(0.25)), Some(0.25));
+        assert_eq!(read(73, Some(1), None), Some(0.0));
+        assert_eq!(read(0, Some(0), Some(0.25)), None);
+        assert_eq!(read(42, None, Some(0.25)), None);
+        for level in [None, Some(f32::NAN), Some(-0.1), Some(1.1)] {
+            assert_eq!(read(42, Some(0), level), None);
+        }
+    }
 
     #[test]
     fn keyboard_suggestions_complete_only_the_verified_prefix() {

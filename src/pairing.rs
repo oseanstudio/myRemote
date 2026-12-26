@@ -124,7 +124,7 @@ struct VerifiedConnection {
     role: watch::Sender<Role>,
 }
 
-type KeyboardFields = HashMap<([u8; 32], [u8; 16]), KeyboardField>;
+type KeyboardFields = HashMap<([u8; 32], [u8; 16]), (watch::Sender<Role>, KeyboardField)>;
 
 #[derive(Default)]
 pub(crate) struct Diagnostics {
@@ -137,6 +137,7 @@ pub(crate) struct Diagnostics {
     pub warm_reopens: AtomicU32,
     pub protocol_errors: AtomicU32,
     pub read_timeouts: AtomicU32,
+    pub preverify_timeouts: AtomicU32,
     pub media_probes: AtomicU32,
     pub airplay_probes: AtomicU32,
     pub(crate) last_verify_ms: Mutex<Option<u128>>,
@@ -160,6 +161,13 @@ pub(crate) struct Diagnostics {
     pub native_skips: AtomicU32,
     pub scroll_gestures: AtomicU32,
     pub back_presses: AtomicU32,
+}
+
+fn timing(value: &Mutex<Option<u128>>) -> String {
+    value
+        .lock()
+        .unwrap()
+        .map_or_else(|| "—".to_owned(), |ms| format!("{ms} ms"))
 }
 
 impl PairingState {
@@ -270,6 +278,26 @@ impl PairingState {
             self.controls().scroll_percent,
             counters.scroll_gestures.load(Ordering::Relaxed)
         );
+        let (mut active, mut ready, mut parked) = (0, 0, 0);
+        for socket in self.remotes.lock().unwrap().values().flatten() {
+            match *socket.role.borrow() {
+                Role::Active => active += 1,
+                Role::Ready => ready += 1,
+                Role::Parked => parked += 1,
+                Role::Retired => {}
+            }
+        }
+        let _ = write!(
+            report,
+            "\nSockets now · {active} active · {ready} ready · {parked} parked · Handovers {}\nLast socket → verified {} · Verified → Remote {}\nVerify rejects {} · Timeouts before verification {} · Media / AirPlay probes {} / {}",
+            counters.replaced_connections.load(Ordering::Relaxed),
+            timing(&counters.last_verify_ms),
+            timing(&counters.last_open_ms),
+            counters.verification_rejections.load(Ordering::Relaxed),
+            counters.preverify_timeouts.load(Ordering::Relaxed),
+            counters.media_probes.load(Ordering::Relaxed),
+            counters.airplay_probes.load(Ordering::Relaxed)
+        );
         let recent = counters.recent.lock().unwrap();
         if recent.is_empty() {
             report.push_str("\nNo incoming Remote connections yet.");
@@ -290,12 +318,6 @@ impl PairingState {
             1 => "Jellyfin",
             2 => "YouTube",
             _ => "None",
-        };
-        let timing = |value: &Mutex<Option<u128>>| {
-            value
-                .lock()
-                .unwrap()
-                .map_or_else(|| "—".to_owned(), |ms| format!("{ms} ms"))
         };
         let keyboard_version = counters
             .keyboard_version
@@ -347,6 +369,10 @@ impl PairingState {
         role: watch::Sender<Role>,
     ) {
         let mut remotes = self.remotes.lock().unwrap();
+        if *self.suspended.borrow() {
+            role.send_replace(Role::Retired);
+            return;
+        }
         let sockets = remotes.entry(controller).or_default();
         if sockets.len() >= MAX_VERIFIED_PER_PHONE {
             // Never displace the live remote to make room for a preflight.
@@ -465,7 +491,8 @@ impl PairingState {
     }
 
     pub fn set_companion_suspended(&self, suspended: bool) {
-        self.suspended.send_if_modified(|current| {
+        let mut remotes = self.remotes.lock().unwrap();
+        let changed = self.suspended.send_if_modified(|current| {
             if *current == suspended {
                 return false;
             }
@@ -475,6 +502,14 @@ impl PairingState {
             *current = suspended;
             true
         });
+        if changed && suspended {
+            // Revoke queued work before a rapid wake can admit fresh sockets.
+            // Socket tasks may still be waiting to observe the power change.
+            for socket in remotes.values().flatten() {
+                socket.role.send_replace(Role::Retired);
+            }
+            remotes.clear();
+        }
     }
 
     pub(crate) fn set_connection_status(&self, status: &'static str) {
@@ -645,6 +680,31 @@ mod tests {
         state.pause_buttons(1, settings.jellyfin);
         assert_eq!(state.controls().jellyfin, JellyfinButtons::default());
         assert_eq!(state.controls().scroll_percent, 25);
+    }
+
+    #[test]
+    fn rapid_sleep_and_wake_revoke_queued_input_before_the_socket_tasks_run() {
+        let directory = tempfile::tempdir().unwrap();
+        let state = PairingState::open(directory.path()).unwrap();
+        let phone = [7; 32];
+        let register = |number| {
+            let role = watch::channel(Role::Ready).0;
+            state.register_verified(phone, number, role.clone());
+            role
+        };
+        let first = register(1);
+        assert!(state.claim_remote(phone, 1, true));
+        let preflight = register(2);
+        state.set_companion_suspended(true);
+        let late = register(3);
+        state.set_companion_suspended(false);
+        for role in [first, preflight, late] {
+            assert_eq!(*role.borrow(), Role::Retired);
+        }
+        assert!(!state.claim_remote(phone, 1, true));
+        let fresh = register(4);
+        assert!(state.claim_remote(phone, 4, true));
+        assert_eq!(*fresh.borrow(), Role::Active);
     }
 
     #[test]
