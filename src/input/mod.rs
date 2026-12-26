@@ -37,24 +37,38 @@ fn mixer_output(program: &str, args: &[&str], until: tokio::time::Instant) -> io
     // Only called by the media worker inside spawn_blocking. Bound the
     // subprocess itself, since dropping a blocking task would leave it running.
     let runtime = tokio::runtime::Handle::try_current().map_err(io::Error::other)?;
-    let output = runtime.block_on(async {
+    runtime.block_on(async {
         if until <= tokio::time::Instant::now() {
             return Err(io::ErrorKind::TimedOut.into());
         }
-        let mut child = tokio::process::Command::new(program);
-        child
+        use tokio::io::AsyncReadExt;
+
+        let mut child = tokio::process::Command::new(program)
             .args(args)
             .stdin(std::process::Stdio::null())
-            .kill_on_drop(true);
-        tokio::time::timeout_at(until, child.output())
-            .await
-            .map_err(io::Error::from)?
-    })?;
-    if output.status.success() {
-        Ok(output.stdout)
-    } else {
-        Err(io::Error::other("mixer command failed"))
-    }
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::null())
+            .kill_on_drop(true)
+            .spawn()?;
+        let mut stdout = child.stdout.take().expect("piped mixer stdout");
+        let mut output = Vec::new();
+        let result = tokio::time::timeout_at(until, async {
+            stdout.read_to_end(&mut output).await?;
+            child.wait().await
+        })
+        .await;
+        match result {
+            Ok(Ok(status)) if status.success() => Ok(output),
+            Ok(Ok(_)) => Err(io::Error::other("mixer command failed")),
+            Ok(Err(error)) => Err(error),
+            Err(error) => {
+                // Dropping a child only schedules best-effort reaping. Wait
+                // for this mixer to exit so the next command can start cleanly.
+                child.kill().await?;
+                Err(io::Error::from(error))
+            }
+        }
+    })
 }
 
 #[cfg(all(test, any(target_os = "macos", target_os = "linux")))]
